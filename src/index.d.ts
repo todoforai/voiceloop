@@ -448,11 +448,18 @@ export interface SpeakerGateOptions {
 }
 export interface SpeakerGateTokenLog {
   text: string; start_ms: number | null; end_ms: number | null; speaker: string | null; is_final: boolean;
-  arrival_ms: number; keep: boolean; reason: string; w: number | null; lab: number | null; labSec: number; ready: boolean;
+  arrival_ms: number; keep: boolean; reason: string; unsure: boolean; w: number | null; lab: number | null; labSec: number; ready: boolean;
 }
+/** A verdict for a token first admitted `unsure`, settled once its audio could be scored. */
+export interface SpeakerGateRevisionLog {
+  text: string; start_ms: number | null; speaker: string | null; at_ms: number; keep: boolean; reason: string; w: number | null; lab: number | null;
+}
+export interface SpeakerGateVerdict { speaker?: string; keep: boolean; unsure: boolean }
+type SpeakerGateToken = { text: string; start_ms?: number; end_ms?: number; speaker?: string; is_final?: boolean };
 export interface SpeakerGateStreamLog {
   pcm: Int16Array; sampleRate: number;
   tokens: SpeakerGateTokenLog[];
+  revisions: SpeakerGateRevisionLog[];
   windows: Array<{ end_ms: number; rms: number; score: number | null }>;
   labelScores: Array<{ at_ms: number; speaker: string; sec: number; score: number }>;
   turns: Array<{ marker: string; at_ms: number; emittedText: string; held: boolean }>;
@@ -477,6 +484,10 @@ export class SpeakerGate {
   endStream(reason?: string): void;
   logTurn(marker: string, emittedText: string, held?: boolean): void;
   pushSent(chunk: Int16Array | Float32Array): void;
-  admit(token: { text: string; start_ms?: number; end_ms?: number; speaker?: string; is_final?: boolean }, prev?: { speaker?: string; keep: boolean }): boolean;
+  /** Keep this token? Never withholds: nothing to judge yet → kept (`verdict().unsure`). */
+  admit(token: SpeakerGateToken, prev?: { speaker?: string; keep: boolean; unsure?: boolean }): boolean;
+  verdict(token: SpeakerGateToken, prev?: { speaker?: string; keep: boolean; unsure?: boolean }): SpeakerGateVerdict;
+  /** Re-judge a token admitted `unsure`; may now drop it (another voice) or settle it. */
+  rejudge(token: SpeakerGateToken, prev?: { speaker?: string; keep: boolean; unsure?: boolean }): SpeakerGateVerdict;
   readonly state: { ready: boolean; window?: number; dropped: number; labels: Record<string, { sec: number; score?: number }> };
 }

@@ -735,6 +735,7 @@ export function makeSonioxSTT(opts) {
   let audioSinceFinal = false, awaitingFinal = false, safetyTimer = null;
   let held = '', holdTimer = null;   // turn closed on a continuation cue, waiting for the rest
   let gatePrev;   // speakerGate: verdict of the last FINAL token (a sub-word piece follows its word)
+  let gated = [];  // speakerGate: this turn's finals [{ t, v }] — `unsure` ones are re-judged as scores land
   let drainDone = null, drainPromise = null, drainTimer = null;   // drain(): mic is off, waiting for the last words
   const usage = makeUsageReporter(sttUsageUrl, apiKey, 'soniox', { model }, opts.fetchFn);
   const OUTBOX_MAX_SAMPLES = 32000;   // ~2s preroll across the token mint + handshake (see Deepgram)
@@ -749,7 +750,19 @@ export function makeSonioxSTT(opts) {
     speakerGate?.pushSent(i16);   // token start_ms/end_ms count from this socket's first sent sample
     usage.add(i16.length);
   };
-  const resetText = () => { finalText = ''; tail = ''; lastInterim = ''; turnStart = 0; };
+  const resetText = () => { finalText = ''; tail = ''; lastInterim = ''; turnStart = 0; gated = []; };
+  // Voice lock never delays text: a final nothing could judge yet is shown at once (unsure) and
+  // re-judged here on every response — retracted if it turns out to be another voice.
+  const settleGated = () => {
+    if (!gated.some((g) => g.v.unsure)) return;
+    let prev, text = '';
+    for (const g of gated) {
+      if (g.v.unsure) g.v = speakerGate.rejudge(g.t, prev);
+      prev = g.v;
+      if (g.v.keep) text += g.t.text;
+    }
+    finalText = text; gatePrev = prev;
+  };
   const dropHold = () => { held = ''; clearTimeout(holdTimer); holdTimer = null; };
   const resetTurn = () => { resetText(); dropHold(); clearTimeout(safetyTimer); safetyTimer = null; awaitingFinal = false; };
   const ms = () => Math.round(performance.now() - (turnStart || performance.now()));
@@ -760,6 +773,7 @@ export function makeSonioxSTT(opts) {
   };
   const endDrain = () => { clearTimeout(drainTimer); drainTimer = null; const done = drainDone; drainDone = drainPromise = null; done?.(); };
   const closeTurn = (force = false, marker = '<end>') => {
+    if (speakerGate) settleGated();   // every emission path (end/fin/drain/safety) uses the latest verdicts
     const seg = (finalText + tail).trim(), t = withHeld(seg), at = ms();
     const hold = !force && sonioxContinues(seg);
     speakerGate?.logTurn?.(marker, t, hold);
@@ -839,6 +853,7 @@ export function makeSonioxSTT(opts) {
         if (!Array.isArray(m.tokens)) return;
         // Tokens are chronological and a response may straddle a boundary (…, <end>, next-turn
         // tokens): handle the markers at their POSITION, so text after one belongs to the next turn.
+        if (speakerGate) settleGated();   // before the tail inherits gatePrev
         let newTail = '', tailPrev = gatePrev;   // gate cursors: finals persist, the partial tail is rebuilt every response
         for (const t of m.tokens) {
           if (t.text === '<end>' || t.text === '<fin>') {
@@ -848,12 +863,13 @@ export function makeSonioxSTT(opts) {
           }
           if (!turnStart) turnStart = performance.now();   // turn's ms clock anchors at its first token
           if (speakerGate) {   // another voice's word: never shown, never sent
-            const v = { speaker: t.speaker, keep: speakerGate.admit(t, t.is_final ? gatePrev : tailPrev) };
-            if (t.is_final) gatePrev = tailPrev = v; else tailPrev = v;
+            const v = speakerGate.verdict(t, t.is_final ? gatePrev : tailPrev);
+            if (t.is_final) { gatePrev = tailPrev = v; gated.push({ t, v }); } else tailPrev = v;
             if (!v.keep) continue;
           }
           if (t.is_final) finalText += t.text; else newTail += t.text;
         }
+        if (speakerGate) settleGated();
         tail = newTail;
         emitPartial();
       };

@@ -15,9 +15,10 @@
 // else (the veto catches diarization mislabels — measured: Soniox put an intruder's "Küldd el" on the
 // owner's label). Before its label has a score, the window alone decides, at a laxer bar (short owner
 // words scored 0.47–0.49 on single windows). Nothing to judge yet (model loading, no scored window —
-// e.g. a quiet/distant voice under minRms — and no label score) → DROP (fail-closed). It used to pass
-// finals, and with auto-send a stranger's sentence was sent before the owner said a word; losing an
-// owner word at session start (re-say it) is the cheaper mistake.
+// e.g. a quiet/distant voice under minRms — and no label score) → KEEP, marked `unsure`: the gate may
+// only ever subtract from plain STT, never delay or swallow it (fail-closed ate every session's first
+// ~1.5 s). The STT re-judges its unsure finals as scores arrive and retracts those that turn out to be
+// someone else; whatever is still unsure when the turn closes goes out as said.
 // Timeline: the STT pushes exactly the samples it sends on the current socket (pushSent) and resets
 // on a new socket, so token start_ms/end_ms index straight into this buffer.
 
@@ -102,7 +103,7 @@ export class SpeakerGate {
     this.model = null;
     (model ? Promise.resolve(model) : loadSpeakerModel(onProgress)).then(
       (m) => { this.model = m; this._modelReadyMs = Date.now() - this._createdAt; this._pump(); },
-      (e) => { this._modelError = String(e?.message || e); console.warn('speaker gate: model load failed — every word is dropped until a new session', e); },
+      (e) => { this._modelError = String(e?.message || e); console.warn('speaker gate: model load failed — voice lock is off (every word passes) until a new session', e); },
     );
     this.resetStream();
   }
@@ -118,7 +119,7 @@ export class SpeakerGate {
     this.labels = new Map();  // label → { segs: [[s, e]], sec, scoredSec, score }
     this._poolSpk = undefined; // label of the last pooled token (a span only grows while the same voice talks)
     this._busy = false; this.dropped = 0;
-    this._log = this._onStreamLog ? { startedAt: Date.now(), pcmChunks: [], pcmSamples: 0, truncated: false, tokens: [], windows: [], labelScores: [], turns: [] } : null;
+    this._log = this._onStreamLog ? { startedAt: Date.now(), pcmChunks: [], pcmSamples: 0, truncated: false, tokens: [], revisions: [], windows: [], labelScores: [], turns: [] } : null;
   }
 
   /** Flush the current stream's diagnostic capture (if `onStreamLog` is attached and anything arrived). */
@@ -132,7 +133,7 @@ export class SpeakerGate {
     for (const c of log.pcmChunks) { pcm.set(c, off); off += c.length; }
     try {
       this._onStreamLog({
-        pcm, sampleRate: SR, tokens: log.tokens, windows: log.windows, labelScores: log.labelScores, turns: log.turns,
+        pcm, sampleRate: SR, tokens: log.tokens, revisions: log.revisions, windows: log.windows, labelScores: log.labelScores, turns: log.turns,
         meta: {
           startedAt: log.startedAt, endedAt: Date.now(), endReason: reason,
           durationSec: +(this.total / SR).toFixed(2), truncated: log.truncated, dropped: this.dropped,
@@ -225,23 +226,47 @@ export class SpeakerGate {
    *  one cursor for finals and a throwaway one per partial tail): a sub-word piece (no leading space)
    *  of the same speaker follows its word's verdict, so a word is never half-dropped. A FINAL token
    *  also feeds its audio to its speaker label's pool. */
-  admit(t, prev) {
-    const cont = !!(prev && !/^\s/.test(t.text) && prev.speaker === t.speaker);
+  admit(t, prev) { return this.verdict(t, prev).keep; }
+
+  /** admit() with the full verdict { speaker, keep, unsure } — `unsure`: kept only because nothing
+   *  could judge it yet; pass the verdict back as `prev`, and to rejudge() later. */
+  verdict(t, prev) {
     if (t.is_final) this._pool(t);
-    const d = cont ? { keep: prev.keep, reason: 'cont', w: null, lab: null, labSec: 0 } : this._judgeDetail(t, prev);
+    const d = this._decide(t, prev);
     if (!d.keep && t.is_final) this.dropped++;
-    if (this._log && !this._log.truncated && this._log.tokens.length < 20000) {
-      this._log.tokens.push({
-        text: t.text, start_ms: t.start_ms ?? null, end_ms: t.end_ms ?? null,
-        speaker: t.speaker ?? null, is_final: !!t.is_final,
-        arrival_ms: Math.round(this.total * 1000 / SR),
-        keep: d.keep, reason: d.reason,
-        w: d.w == null ? null : +d.w.toFixed(4),
-        lab: d.lab == null ? null : +d.lab.toFixed(4),
-        labSec: +d.labSec.toFixed(2), ready: !!this.model,
-      });
+    this._logToken(t, d);
+    return { speaker: t.speaker, keep: d.keep, unsure: d.unsure };
+  }
+
+  /** Re-judge an `unsure` token now that more is known (no re-pooling). A settled verdict is logged
+   *  to `revisions`, not `tokens` — tokens stay one entry per STT token for the replay tools. */
+  rejudge(t, prev) {
+    const d = this._decide(t, prev);
+    if (!d.unsure) {
+      if (!d.keep && t.is_final) this.dropped++;
+      if (this._log && !this._log.truncated && this._log.revisions.length < 20000) this._log.revisions.push({ text: t.text, start_ms: t.start_ms ?? null, speaker: t.speaker ?? null, at_ms: Math.round(this.total * 1000 / SR), keep: d.keep, reason: d.reason, w: d.w == null ? null : +d.w.toFixed(4), lab: d.lab == null ? null : +d.lab.toFixed(4) });
     }
-    return d.keep;
+    return { speaker: t.speaker, keep: d.keep, unsure: d.unsure };
+  }
+
+  _decide(t, prev) {
+    const cont = !!(prev && !/^\s/.test(t.text) && prev.speaker === t.speaker);
+    const d = cont ? { keep: prev.keep, reason: 'cont', w: null, lab: null, labSec: 0 } : this._judgeDetail(t, prev);
+    d.unsure = cont ? !!prev.unsure : ['follow', 'no_score', 'no_model'].includes(d.reason);   // a piece shares its word's fate; an unscored word stays open
+    return d;
+  }
+
+  _logToken(t, d) {
+    if (!this._log || this._log.truncated || this._log.tokens.length >= 20000) return;
+    this._log.tokens.push({
+      text: t.text, start_ms: t.start_ms ?? null, end_ms: t.end_ms ?? null,
+      speaker: t.speaker ?? null, is_final: !!t.is_final,
+      arrival_ms: Math.round(this.total * 1000 / SR),
+      keep: d.keep, reason: d.reason, unsure: d.unsure,
+      w: d.w == null ? null : +d.w.toFixed(4),
+      lab: d.lab == null ? null : +d.lab.toFixed(4),
+      labSec: +d.labSec.toFixed(2), ready: !!this.model,
+    });
   }
 
   // Soniox token times are ~60 ms stamps, not the word's sound: pooling them raw fed the model
@@ -276,7 +301,7 @@ export class SpeakerGate {
   // Relative label gate (normal: drop a label beaten by ≥0.12 by another label; strict: keep only
   // the top-scoring label). A scored window decides before a label has a score or in its gray zone;
   // only an unscored tail (silence / quiet end of a kept sentence) follows the previous kept word
-  // of the same label. Nothing known yet stays fail-closed.
+  // of the same label. Nothing known yet → kept, unsure (see the header).
   _judgeDetail(t, prev) {
     if (t.start_ms == null || t.end_ms == null) return { keep: true, reason: 'no_ts', w: null, lab: null, labSec: 0 };
     const lab = this._label(t.speaker), w = this.windowScore((t.start_ms + t.end_ms) * SR / 2000), o = this.o, labSec = lab?.sec ?? 0;
@@ -293,7 +318,7 @@ export class SpeakerGate {
     }
     if (w != null) return r(w >= o.windowThreshold, w >= o.windowThreshold ? 'win_ok' : 'win_low');
     const follow = !!(prev?.keep && prev.speaker === t.speaker);
-    return r(follow, follow ? 'follow' : this.model ? 'no_score' : 'no_model');
+    return r(true, follow ? 'follow' : this.model ? 'no_score' : 'no_model');
   }
 
   /** Debug/UI snapshot: per-label scores + the latest window. */

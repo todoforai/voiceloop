@@ -551,9 +551,9 @@ test('deepgram: native EndOfTurn during the commit safety window wins (no duplic
 
 import { makeSonioxSTT } from './stt.js';
 
-async function makeSX() {
+async function makeSX(extra = {}) {
   const events = { partials: [], finals: [] };
-  const stt = makeSonioxSTT({
+  const stt = makeSonioxSTT({ ...extra,
     apiKey: 'k', sttTokenUrl: 'http://x/api/v1/stt/soniox-token', sttLang: 'en', keyterms: ['TODOforAI'],
     onPartial: (text) => events.partials.push(text),
     onFinal: (text) => events.finals.push(text),
@@ -583,6 +583,23 @@ test('soniox: continuous + nativeEOT, key in the subprotocol list, config frame 
   assert.deepEqual(cfg.language_hints, ['en']);
   assert.deepEqual(cfg.context, { terms: ['TODOforAI'] });
   assert.ok(ws().sent[1] instanceof ArrayBuffer, 'preroll audio flushed after the config frame');
+  stt.close();
+}));
+
+// Voice lock must never cost the plain STT anything: words it can't judge yet show at once, and a
+// later verdict can only retract them (fake gate: no verdict until `known` is set).
+test('soniox voice lock: unjudged words show immediately; a later "other voice" verdict retracts them', () => withStubs(async () => {
+  const known = new Map();
+  const judge = (t, prev) => known.has(t.text) ? { speaker: t.speaker, keep: known.get(t.text), unsure: false } : { speaker: t.speaker, keep: true, unsure: true };
+  const speakerGate = { resetStream() {}, pushSent() {}, endStream() {}, verdict: judge, rejudge: judge };
+  const { stt, events, ws } = await makeSX({ speakerGate });
+  toks(ws(), { ...tok(' mine', true), speaker: '1' }, { ...tok(' theirs', true), speaker: '2' }, { ...tok(' tail', false), speaker: '1' });
+  assert.equal(events.partials.at(-1), 'mine theirs tail', 'nothing waits for the gate');
+  known.set(' theirs', false); known.set(' mine', true);
+  toks(ws(), { ...tok(' more', false), speaker: '1' });
+  assert.equal(events.partials.at(-1), 'mine more', 'judged-other word retracted');
+  toks(ws(), tok('<end>', true));
+  assert.deepEqual(events.finals, ['mine']);
   stt.close();
 }));
 

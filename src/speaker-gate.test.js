@@ -15,17 +15,25 @@ async function gateWith(segments, opts = {}) {   // [[sec, sign]] → gate that 
   return g;
 }
 
-test('window decides before a label has a score; nothing known → dropped (fail-closed)', async () => {
+test('window decides before a label has a score; nothing known → kept unsure, re-judged later', async () => {
   const g = await gateWith([[2, 1], [2, -1]]);
   assert.equal(g.admit({ text: ' hi', start_ms: 500, end_ms: 900, speaker: '1', is_final: false }), true);
   assert.equal(g.admit({ text: ' yo', start_ms: 3500, end_ms: 3900, speaker: '2', is_final: false }), false);
   const cold = new SpeakerGate({ voiceprint: VP, model: new Promise(() => {}) });
-  assert.equal(cold.admit({ text: ' a', start_ms: 0, end_ms: 100, is_final: true }), false);
+  assert.deepEqual(cold.verdict({ text: ' a', start_ms: 0, end_ms: 100, is_final: true }), { speaker: undefined, keep: true, unsure: true });
   // A quiet voice (window under minRms → no score) with no label score yet is not waved through either
   const quiet = await gateWith([[2, 0.05]]);
   assert.equal(quiet.windowScore(8000), undefined);
-  assert.equal(quiet.admit({ text: ' psst', start_ms: 300, end_ms: 700, speaker: '2', is_final: true }), false);
-  assert.equal(cold.admit({ text: ' a', start_ms: 0, end_ms: 100, is_final: false }), false);
+  assert.equal(quiet.admit({ text: ' psst', start_ms: 300, end_ms: 700, speaker: '2', is_final: true }), true);
+  assert.equal(cold.admit({ text: ' a', start_ms: 0, end_ms: 100, is_final: false }), true);
+  // Unsure → re-judged once a window covers it: another voice is retracted, the owner settles
+  const late = new SpeakerGate({ voiceprint: VP, model });
+  const yo = { text: ' yo', start_ms: 500, end_ms: 900, speaker: '2', is_final: true }, hi = { ...yo, text: ' hi', speaker: '1' };
+  assert.equal(late.verdict(yo).unsure, true);
+  await tick(); late.pushSent(tone(2, -1)); await tick();
+  assert.deepEqual(late.rejudge(yo), { speaker: '2', keep: false, unsure: false });
+  const own = await gateWith([[2, 1]]);
+  assert.deepEqual(own.rejudge(hi), { speaker: '1', keep: true, unsure: false });
 });
 
 test('label score, optional window veto, and sub-word piece follows its word', async () => {
@@ -117,8 +125,8 @@ test('unscored silence tail follows kept same-speaker word; scored low window dr
   const kept = { speaker: '1', keep: true };
   g.windowScore = () => undefined;                 // trailing silence: no window
   assert.equal(g.admit(w, kept), true);
-  assert.equal(g.admit(w), false);                 // nothing accepted yet → still fail-closed
-  assert.equal(g.admit(w, { speaker: '2', keep: true }), false);
+  assert.deepEqual(g.verdict(w), { speaker: '1', keep: true, unsure: true });   // nothing known → kept, unsure
+  assert.equal(g.verdict(w, { speaker: '2', keep: true }).unsure, true);
   g.windowScore = () => 0.25;                      // scored window below windowThreshold (0.30) → drops
   assert.equal(g.admit(w, kept), false);
   g.labels.set('1', { segs: [], sec: 3, scoredSec: 3, score: 0.44 });
