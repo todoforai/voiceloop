@@ -138,3 +138,23 @@ test('unscored silence tail follows kept same-speaker word; scored low window dr
   g.windowScore = () => 0.7;
   assert.equal(g.admit(w, kept), false);
 });
+
+test('several voiceprints: any allowed voice passes, and allowed people never outscore each other', async () => {
+  const g = await gateWith([[2, 1], [2, -1]], { voiceprints: [[1, 0], [0, 1]], voiceprint: undefined, mode: 'strict' });
+  assert.equal(g.admit({ text: ' hi', start_ms: 500, end_ms: 900, speaker: '1', is_final: false }), true);
+  assert.equal(g.admit({ text: ' yo', start_ms: 3500, end_ms: 3900, speaker: '2', is_final: false }), true);
+  const w = (speaker) => ({ text: ' szia', start_ms: 1000, end_ms: 1200, speaker, is_final: false });
+  g.labels.set('1', { segs: [], sec: 4, scoredSec: 4, score: 0.70, who: 0 });
+  g.labels.set('2', { segs: [], sec: 4, scoredSec: 4, score: 0.55, who: 1 });   // the other allowed person: strict keeps it
+  g.labels.set('3', { segs: [], sec: 4, scoredSec: 4, score: 0.60, who: 0 });   // a lookalike of print 0: strict drops it
+  assert.equal(g.admit(w('2')), true);
+  assert.equal(g.admit(w('3')), false);
+});
+
+test('enabled flips live: off passes every word settled, on judges again', async () => {
+  const g = await gateWith([[2, -1]], { enabled: false });
+  const yo = { text: ' yo', start_ms: 500, end_ms: 900, speaker: '2', is_final: false };
+  assert.deepEqual(g.verdict(yo), { speaker: '2', keep: true, unsure: false });
+  g.enabled = true;
+  assert.equal(g.admit(yo), false);
+});

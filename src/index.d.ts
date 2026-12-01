@@ -183,7 +183,7 @@ export interface VoiceAgentOptions {
   /** Provider-specific extras forwarded to the STT factory (Soniox: endpointLatencyLevel 0–3, endpointSensitivity −1..1). */
   sttOptions?: Record<string, unknown>;
   /** Voice lock: drop transcribed words not spoken by the enrolled owner (Soniox only — uses its
-   *  per-token times + diarization labels). Build with `new SpeakerGate({ voiceprint })`. */
+   *  per-token times + diarization labels). Build with `new SpeakerGate({ voiceprints })`. */
   speakerGate?: SpeakerGate | null;
   /** Every tool the model may call. voiceloop ships NO built-in tools — a voice library has no
    *  business knowing what a "todo" is — so product tools (and their `run`) are supplied here. */
@@ -479,7 +479,10 @@ export function loadSpeakerModel(onProgress?: (loaded: number, total: number) =>
 /** Voiceprint from ~15 s of the owner reading (16 kHz mono Float32). Throws on too little speech. */
 export function enrollSpeaker(pcm: Float32Array, options?: { onProgress?: (loaded: number, total: number) => void; model?: SpeakerModel }): Promise<Voiceprint>;
 export class SpeakerGate {
-  constructor(options: { voiceprint: ArrayLike<number>; onProgress?: (loaded: number, total: number) => void; model?: SpeakerModel; onStreamLog?: (log: SpeakerGateStreamLog) => void } & SpeakerGateOptions);
+  /** `voiceprints`: several allowed voices (best match wins); `voiceprint`: one. `enabled` (default
+   *  true) can be flipped live: off → every word passes. */
+  constructor(options: ({ voiceprint: ArrayLike<number>; voiceprints?: undefined } | { voiceprints: ArrayLike<number>[]; voiceprint?: undefined }) & { enabled?: boolean; onProgress?: (loaded: number, total: number) => void; model?: SpeakerModel; onStreamLog?: (log: SpeakerGateStreamLog) => void } & SpeakerGateOptions);
+  enabled: boolean;
   resetStream(): void;
   endStream(reason?: string): void;
   logTurn(marker: string, emittedText: string, held?: boolean): void;

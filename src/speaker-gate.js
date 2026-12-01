@@ -71,6 +71,8 @@ export function loadSpeakerModel(onProgress) {
 }
 
 const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+/** Best cosine over the allowed prints → { score, who } (who = index of the winning print). */
+const bestOf = (vps, e) => { let score = -Infinity, who = 0; vps.forEach((v, i) => { const d = dot(v, e); if (d > score) { score = d; who = i; } }); return { score, who }; };
 
 /** Voiceprint from an enrollment recording (16 kHz mono Float32, ~15 s of the owner reading):
  *  silence stripped, 2.5 s windows (1.5 s hop) embedded and averaged. Returns a plain number[]. */
@@ -91,8 +93,13 @@ export async function enrollSpeaker(pcm, { onProgress, model } = {}) {
 export class SpeakerGate {
   /** `model` ({ embed(pcm) → unit vector }) overrides the CDN-loaded one — Node replays, tests.
    *  `onStreamLog(dump)` (optional, dev/diagnostics) receives the full stream PCM + per-token verdicts on stream end. */
-  constructor({ voiceprint, onProgress, model, onStreamLog, mode, ...opts }) {
-    this.vp = Float32Array.from(voiceprint);
+  constructor({ voiceprint, voiceprints, onProgress, model, onStreamLog, mode, enabled = true, ...opts }) {
+    // Several allowed voices (people, or one person's prints from different sessions): a sound scores
+    // as its best-matching print, and remembers which one (`who`) for the per-person label margin.
+    this.vps = (voiceprints?.length ? voiceprints : [voiceprint]).map((v) => Float32Array.from(v));
+    /** Live switch: off → every word passes (settled, not unsure); scoring keeps running so turning it
+     *  back on mid-session judges at once. */
+    this.enabled = enabled;
     const preset = mode && SPEAKER_GATE_PRESETS[mode] ? SPEAKER_GATE_PRESETS[mode] : null;
     this.o = { ...SPEAKER_GATE_DEFAULTS, ...preset, ...opts };
     this._onStreamLog = onStreamLog || null;
@@ -188,7 +195,7 @@ export class SpeakerGate {
           const pcm = this._slice(end - win, end);
           let rms = 0; for (let i = 0; i < pcm.length; i++) rms += pcm[i] * pcm[i];
           const rmsVal = Math.sqrt(rms / pcm.length);
-          const score = rmsVal < this.o.minRms ? null : dot(this.vp, await this.model.embed(pcm));
+          const score = rmsVal < this.o.minRms ? null : bestOf(this.vps, await this.model.embed(pcm)).score;
           if (gen !== this._gen) return;
           this.windows.push({ end, score });
           if (this._log && !this._log.truncated) this._log.windows.push({ end_ms: Math.round(end * 1000 / SR), rms: +rmsVal.toFixed(5), score: score == null ? null : +score.toFixed(4) });
@@ -203,9 +210,9 @@ export class SpeakerGate {
         for (let i = lab.segs.length - 1; i >= 0 && len < this.o.labelMaxSec * SR; i--) { const p = this._slice(...lab.segs[i]); parts.unshift(p); len += p.length; }
         const pcm = new Float32Array(len); let o = 0; for (const p of parts) { pcm.set(p, o); o += p.length; }
         if (len >= 0.5 * SR) {
-          const score = dot(this.vp, await this.model.embed(pcm));
+          const { score, who } = bestOf(this.vps, await this.model.embed(pcm));
           if (gen === this._gen) {
-            lab.score = score;
+            lab.score = score; lab.who = who;
             if (this._log && !this._log.truncated) this._log.labelScores.push({ at_ms: Math.round(this.total * 1000 / SR), speaker: labKey, sec: +lab.sec.toFixed(2), score: +score.toFixed(4) });
           }
         }
@@ -250,6 +257,7 @@ export class SpeakerGate {
   }
 
   _decide(t, prev) {
+    if (!this.enabled) return { keep: true, unsure: false, reason: 'off', w: null, lab: null, labSec: 0 };
     const cont = !!(prev && !/^\s/.test(t.text) && prev.speaker === t.speaker);
     const d = cont ? { keep: prev.keep, reason: 'cont', w: null, lab: null, labSec: 0 } : this._judgeDetail(t, prev);
     d.unsure = cont ? !!prev.unsure : ['follow', 'no_score', 'no_model'].includes(d.reason);   // a piece shares its word's fate; an unscored word stays open
@@ -294,12 +302,13 @@ export class SpeakerGate {
   _label(k) {
     if (k == null) return null;
     let l = this.labels.get(k);
-    if (!l) this.labels.set(k, l = { segs: [], sec: 0, scoredSec: 0, score: undefined });
+    if (!l) this.labels.set(k, l = { segs: [], sec: 0, scoredSec: 0, score: undefined, who: undefined });
     return l;
   }
 
   // Relative label gate (normal: drop a label beaten by ≥0.12 by another label; strict: keep only
-  // the top-scoring label). A scored window decides before a label has a score or in its gray zone;
+  // the top-scoring label) — among labels matching the SAME allowed print, so two allowed people
+  // never outscore each other; it still separates a person from a similar voice / their over-split. A scored window decides before a label has a score or in its gray zone;
   // only an unscored tail (silence / quiet end of a kept sentence) follows the previous kept word
   // of the same label. Nothing known yet → kept, unsure (see the header).
   _judgeDetail(t, prev) {
@@ -310,7 +319,7 @@ export class SpeakerGate {
     if (lab?.score != null) {
       if (o.labelMargin != null) {
         let best = -Infinity;
-        for (const [k, l] of this.labels) if (k !== t.speaker && l.score != null && l.score > best) best = l.score;
+        for (const [k, l] of this.labels) if (k !== t.speaker && l.score != null && l.who === lab.who && l.score > best) best = l.score;
         if (o.labelMargin === 0 ? best > lab.score : best - lab.score >= o.labelMargin) return r(false, 'label_outscored');
       }
       if (lab.score >= o.threshold) return r(true, 'label_ok');
