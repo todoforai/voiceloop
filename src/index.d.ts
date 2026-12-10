@@ -18,6 +18,7 @@ export type VoiceAgentEvent =
   // running:true = loop call announced, executing now (display-only spinner; no result yet).
   // The outcome event follows with the same `id` and replaces it in place.
   | { type: 'tool'; name: string; args: Record<string, unknown>; result?: unknown; id?: string; running?: true }
+  | { type: 'diag'; diag: 'yield' | 'resume' }                            // barge-in stage one: the voice was held for the user's first words / went on after they came to nothing
   | { type: 'echo'; text: string }                                        // dropped self-echo (the agent's own TTS leaked into the mic) — diagnostics only
   | { type: 'diag'; diag: 'aec-fallback'; message: string }               // once/session: AEC loopback failed → TTS plays un-cancelled (self-echo only text-filtered)
   | { type: 'diag'; diag: 'presynth'; text: string }
@@ -90,6 +91,12 @@ export type TtsProgress = (spokenText: string, scope: string) => void;
 export interface VoiceTTS {
   speak(input: AsyncIterable<string> | string, signal?: AbortSignal, fromNw?: number): Promise<string>;
   stop?(): void;
+  /** Optional hold protocol (barge-in stage one): `pause()` silences the reply without ending it
+   *  (speak() stays pending) and returns false when there is nothing to hold; `resume()` goes on.
+   *  Without it the first words over a reply cut it. */
+  pause?(): boolean;
+  resume?(): void;
+  readonly paused?: boolean;
   presynth?(text: string): void;
   clearPresynth?(): void;
   /** Eagerly prepare the synth engine (load models, JIT) so the first utterance has no cold start. */
@@ -211,6 +218,9 @@ export interface VoiceAgentOptions {
    *  real barge-in and cut the reply. Higher = short backchannels ("mhm","yeah") don't interrupt; 0 =
    *  any transcribed char interrupts. Default 3 (see tuning.js TUNING.BARGE_IN_MIN_CHARS). */
   bargeInMinChars?: number;
+  /** The history note recorded behind a reply the user cut: `heard` is the voiced prefix of `answer`.
+   *  Return '' for none. Default: the exported `cutNote` (the `[CUT]` line VOICE_SYSMSG explains). */
+  cutNote?: (heard: string, answer: string) => string;
   onEvent?: (event: VoiceAgentEvent) => void;
 }
 
@@ -397,6 +407,11 @@ export class StreamingTTS implements VoiceTTS {
    *  else). Returns false when the seek can't be honoured (nothing playing, or past the text
    *  streamed so far) — check it before moving a cursor. */
   seek(nwIndex: number): boolean;
+  /** Hold the voice without ending the reply: speak() stays pending and `resume()` re-voices the
+   *  held sentence from its start; `stop()`/abort end it. False when no reply is being spoken. */
+  pause(): boolean;
+  resume(): void;
+  readonly paused: boolean;
 }
 /** Human-grade cloud voices. Pass `ttsUrl` (your backend proxy, key stays server-side); `apiKey`
  *  talks to ElevenLabs directly and is dev-only. `headers` authenticate proxy requests
@@ -436,6 +451,12 @@ export const TUNING: Record<string, any>;
 export function isSelfEcho(heard: string, reply: string, options?: { threshold?: number; window?: number; minHits?: number }): boolean;
 export function novelChars(heard: string, reply: string): number;
 export function hasNovelStopWord(heard: string, reply: string, stopWords?: string[]): boolean;
+/** The `[CUT]` history note VoiceAgent records behind a reply the user cut: the last words voiced
+ *  and the text that never was. '' when nothing was left unsaid. */
+export function cutNote(heard: string, answer: string): string;
+/** Where a reply was cut — the bounded heard tail and unsaid remainder a custom `cutNote` formats.
+ *  null when nothing was left unsaid. */
+export function cutPoint(heard: string, answer: string): { heard: string; unsaid: string } | null;
 /** Render a tool result the way the agent reports it to the model (and to `tool` events). */
 export function toolResultText(result: unknown): string;
 

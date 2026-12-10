@@ -1,7 +1,7 @@
 export {
   VoiceAgent, StreamingTTS, PiperTTS,
   unlockAudio, warmVad, setPlaybackIO, ttsLevel,
-  isSelfEcho, novelChars, hasNovelStopWord, toolResultText,
+  isSelfEcho, novelChars, hasNovelStopWord, cutNote, cutPoint, toolResultText,
   VOICE_SYSMSG, LANG_NAMES,
 } from './voice-agent.js';
 export {

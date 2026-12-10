@@ -7,9 +7,9 @@
 // stopped/blank; held turns queue without replying; and N turns fired back-to-back run STRICTLY
 // serially (never two LLM/TTS at once), with history staying chronological.
 
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { VoiceAgent, isSelfEcho, novelChars } from './voice-agent.js';
+import { VoiceAgent, isSelfEcho, novelChars, cutNote } from './voice-agent.js';
 
 // A controllable fake TTS: records concurrency (how many speaks overlap) and resolves with the
 // full streamed text as the "heard" prefix. `gate` lets a test hold a turn open to probe overlap.
@@ -1690,4 +1690,116 @@ test('finish() drains the STT (late final still emitted), then destroys; destroy
     c.agent.destroy();
     await p;   // resolves: close() ended the drain
   } finally { STT_PROVIDERS.elevenlabs = orig; }
+});
+
+// ── YIELD: barge-in stage one holds the voice instead of cutting the reply ───────────────────────
+// The hold stage is off by default (BARGE_IN_CUT_FACTOR 1) — these tests turn it on.
+const { TUNING: T } = await import('./tuning.js');
+after(() => { T.BARGE_IN_CUT_FACTOR = 1; });
+const holdable = (tts) => { T.BARGE_IN_CUT_FACTOR = 3; tts.paused = false; tts.pauses = 0; tts.pause = () => { tts.pauses++; return tts.paused = true; }; tts.resume = () => { tts.paused = false; }; };
+
+test('YIELD: a few novel words hold the reply; an empty final resumes it; more words cut it', () =>
+  withSttAgent(async ({ agent, tts, events, stt, finish }) => {
+    holdable(tts); const before = tts.stopped;
+    stt.onPartial('hmm okay', 100);                          // 7 novel chars: over the hold bar, under the cut bar
+    assert.equal(tts.paused, true, 'voice held');
+    assert.equal(tts.stopped, before, 'reply not cut');
+    assert.equal(agent.state, 'speaking', 'the reply is still the live turn');
+    assert.equal(agent._abort.signal.aborted, false, 'LLM stream left running');
+
+    stt.onFinal('', 200);                                    // the turn closed on nothing (noise)
+    assert.equal(tts.paused, false, 'reply resumed');
+    assert.deepEqual(events.filter((e) => e.type === 'diag' && /yield|resume/.test(e.diag)).map((e) => e.diag), ['yield', 'resume']);
+
+    stt.onPartial('hmm okay', 300);
+    stt.onPartial('hmm okay but what about the pricing', 400);   // plainly a turn → cut now
+    assert.equal(tts.stopped, before + 1, 'reply cut');
+    assert.equal(agent.state, 'listening');
+    await finish();
+  }));
+
+test('YIELD: silence after the hold resumes the reply on the timer', () =>
+  withSttAgent(async ({ tts, stt, finish }) => {
+    const { TUNING } = await import('./tuning.js');
+    const ms = TUNING.YIELD_RESUME_MS; TUNING.YIELD_RESUME_MS = 5;
+    try {
+      holdable(tts); const before = tts.stopped;
+      stt.onPartial('hmm okay', 100);
+      assert.equal(tts.paused, true);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(tts.paused, false, 'resumed by the timer');
+      assert.equal(tts.stopped, before);
+      stt.onPartial('hmm okay', 150);                        // the same words, still in the open STT turn
+      assert.equal(tts.paused, false, 'not held again for words it already waited on');
+      stt.onPartial('hmm okay then', 160);
+      assert.equal(tts.paused, true, 'more words hold it again');
+    } finally { TUNING.YIELD_RESUME_MS = ms; }
+    await finish();
+  }));
+
+test('YIELD: a TTS that cannot hold is cut as before', () =>
+  withSttAgent(async ({ agent, tts, stt, finish }) => {
+    T.BARGE_IN_CUT_FACTOR = 3;
+    const before = tts.stopped;
+    stt.onPartial('hmm okay', 100);
+    assert.equal(tts.stopped, before + 1);
+    assert.equal(agent.state, 'listening');
+    await finish();
+  }));
+
+test('CUT: a cut reply is followed by a [CUT] note carrying the heard end and the unsaid rest', async () => {
+  const tts = {
+    stop() {},
+    async speak(stream, signal) {
+      const it = stream[Symbol.asyncIterator]();
+      await it.next(); await it.next();                       // the whole reply has streamed
+      await new Promise((r) => signal.addEventListener('abort', r, { once: true }));
+      return 'First part.';                                   // …but only this was voiced
+    },
+  };
+  async function* llm() { yield { text: 'First part. ' }; yield { text: 'Second part never said.' }; await new Promise(() => {}); }
+  const { agent } = makeAgent({ tts, llm });
+  agent.sendUserText('go');
+  for (let i = 0; i < 10; i++) await settle();
+  agent.interrupt();
+  for (let i = 0; i < 10; i++) await settle();
+  assert.deepEqual(agent.history.slice(-2), [
+    { role: 'assistant', content: 'First part.' },
+    { role: 'user', content: '[CUT] Your reply was cut off. Heard up to: "First part.". Not said: "Second part never said."' },
+  ]);
+});
+
+test('cutNote: empty when nothing was left unsaid; bounded on both sides', () => {
+  assert.equal(cutNote('All of it.', 'All of it.'), '');
+  const note = cutNote('h'.repeat(300), 'h'.repeat(300) + ' ' + 'u'.repeat(900));
+  assert.ok(note.includes(`"…${'h'.repeat(120)}"`) && note.includes(`"${'u'.repeat(400)}…"`), note);
+});
+
+test('YIELD: a held turn that finals as our own echo resumes the reply instead of cutting it', () =>
+  withSttAgent(async ({ agent, tts, events, stt, finish }) => {
+    holdable(tts); const before = tts.stopped;
+    stt.onPartial('hmm okay', 100);
+    assert.equal(tts.paused, true);
+    const hist = agent.history.length;
+    stt.onFinal(ECHO, 200);                                  // the STT corrected itself: it was the reply all along
+    await settle();
+    assert.equal(tts.paused, false, 'resumed');
+    assert.equal(tts.stopped, before);
+    assert.equal(agent.history.length, hist, 'no user turn');
+    assert.ok(events.some((e) => e.type === 'echo'));
+    await finish();
+  }));
+
+test('CUT: a cut note alone is not a pending turn — hold/release after a cut starts no reply', async () => {
+  let calls = 0;
+  const tts = { stop() {}, async speak(stream, signal) { const it = stream[Symbol.asyncIterator](); await it.next(); await it.next(); await new Promise((r) => signal.addEventListener('abort', r, { once: true })); return 'First part.'; } };
+  async function* llm() { calls++; yield { text: 'First part. ' }; yield { text: 'Second part.' }; await new Promise(() => {}); }
+  const { agent } = makeAgent({ tts, llm });
+  agent.sendUserText('go');
+  for (let i = 0; i < 10; i++) await settle();
+  agent.interrupt();
+  for (let i = 0; i < 10; i++) await settle();
+  agent.setHeld(true); agent.setHeld(false);
+  for (let i = 0; i < 10; i++) await settle();
+  assert.equal(calls, 1);
 });
