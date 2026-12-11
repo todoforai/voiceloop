@@ -644,3 +644,15 @@ test('setPlaybackIO: routes playback through the host clip, honors abort and nat
     assert.equal(clips.length, 2, 'nothing played after abort');
   } finally { setPlaybackIO(null); }
 });
+
+test('char timing: a clip with charStarts reports the exact heard prefix, not the linear estimate', async () => {
+  // "Hi there." voiced slowly at first: only "Hi" (2 chars) has started by 0.5s of a 1s clip —
+  // the linear estimate would say 4 of 8 ("Hi th").
+  class TimedTTS extends StreamingTTS {
+    async _synth(text) { return Object.assign(blob(text), { charStarts: [0, 0.1, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9] }); }
+  }
+  const tts = new TimedTTS('v');
+  const ac = new AbortController();
+  const out = await play(tts, 'Hi there.', ac.signal, (a) => { a.tick(0.5); ac.abort(); return true; });
+  assert.equal(out, 'Hi');
+});

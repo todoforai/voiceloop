@@ -121,3 +121,15 @@ test('without getWsToken the HTTP path is untouched', async () => {
   const b = await tts._synth('Teszt.'); assert.equal(await b.text(), 'httpmp3'); assert.equal(sockets.length, 0);
   assert.deepEqual(httpCalls[0], { text: 'Teszt.', model_id: 'eleven_flash_v2_5', language_code: 'hu', voice_id: 'JBFqnCBsd6RMkjVDRZzb', output_format: 'mp3_44100_64' });
 });
+
+test('ws: alignment frames become per-char start times on the clip (whitespace skipped)', async () => {
+  installWS({ onSend: (ws, m) => { if (m.text && m.context_id.startsWith('c')) {
+    ws.reply({ audio: B64, contextId: m.context_id, alignment: { chars: ['H', 'i', ' '], charStartTimesMs: [0, 100, 200], charDurationsMs: [100, 100, 50] } });
+    ws.reply({ audio: B64, contextId: m.context_id, alignment: { chars: ['y', 'o'], charStartTimesMs: [250, 330], charDurationsMs: [80, 120] } });
+    ws.reply({ isFinal: true, contextId: m.context_id });
+  } } });
+  const tts = new ElevenLabsTTS({ apiKey: 'k' });
+  const b = await tts._synthWs('Hi yo');
+  assert.deepEqual(b.charStarts, [0, 0.1, 0.25, 0.33]);
+  tts.close?.();
+});

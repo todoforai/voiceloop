@@ -143,6 +143,11 @@ export class ElevenLabsTTS extends StreamingTTS {
     const { ws } = conn;
     const id = `c${++this._ctxN}`;
     const chunks = [];
+    // Char timing (sync_alignment): when each non-whitespace char starts, in seconds from the clip's
+    // start — the player's exact spoken cursor (see nwAt in voice-agent.js). The frames' times
+    // already run on across the context's audio chunks (measured on flash v2.5).
+    const starts = [];
+    const align = ({ chars = [], charStartTimesMs: at = [] }) => chars.forEach((c, i) => { if (/\S/.test(c)) starts.push(at[i] / 1000); });
     const blob = await new Promise((resolve, reject) => {
       let settled = false;
       const settle = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); conn.pending.delete(id); signal?.removeEventListener('abort', onAbort); fn(v); };
@@ -153,9 +158,9 @@ export class ElevenLabsTTS extends StreamingTTS {
       const onAbort = () => { try { ws.send(JSON.stringify({ context_id: id, close_context: true })); } catch {} settle(resolve, null); };
       signal?.addEventListener('abort', onAbort, { once: true });
       conn.pending.set(id, {
-        audio: (b64) => chunks.push(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))),
+        audio: (b64, alignment) => { chunks.push(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))); if (alignment) align(alignment); },
         // A final with no audio for real text is a provider failure, not an abort: fall back.
-        final: () => chunks.length ? settle(resolve, new Blob(chunks, { type: 'audio/mpeg' })) : fail(new Error('ws clip empty')),
+        final: () => chunks.length ? settle(resolve, Object.assign(new Blob(chunks, { type: 'audio/mpeg' }), starts.length ? { charStarts: starts } : {})) : fail(new Error('ws clip empty')),
         error: fail,
       });
       try {
@@ -192,7 +197,7 @@ export class ElevenLabsTTS extends StreamingTTS {
     const deadline = new Promise((_, rej) => { deadlineTimer = setTimeout(() => rej(new Error('ws open timeout')), WS_OPEN_TIMEOUT_MS); });
     try {
       if (!WS) throw new Error('WebSocket unavailable');
-      const q = new URLSearchParams({ model_id: this.modelId, output_format: this.format, inactivity_timeout: String(WS_INACTIVITY_S) });
+      const q = new URLSearchParams({ model_id: this.modelId, output_format: this.format, inactivity_timeout: String(WS_INACTIVITY_S), sync_alignment: 'true' });
       if (this.languageCode) q.set('language_code', this.languageCode);
       if (this.getWsToken) {
         const { token } = await Promise.race([this.getWsToken(), deadline]);
@@ -226,7 +231,7 @@ export class ElevenLabsTTS extends StreamingTTS {
         return;
       }
       if (!p) return;
-      if (m.audio) p.audio(m.audio);
+      if (m.audio) p.audio(m.audio, m.alignment);
       if (m.isFinal || m.is_final) p.final();
     };
     ws.onclose = () => this._retire(conn, true, new Error('ws closed'));
