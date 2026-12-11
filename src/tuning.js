@@ -27,18 +27,6 @@ export const TUNING = {
   // snappier interruption. 0 = any single transcribed character interrupts (most aggressive).
   BARGE_IN_MIN_CHARS: 6,
 
-  // Barge-in is two-staged: BARGE_IN_MIN_CHARS novel chars only HOLD the voice (the reply resumes
-  // if those words come to nothing); this many times that — plainly a turn of its own — cuts the
-  // reply at once, as does a stop word below or the turn's final. Higher = longer held before a cut
-  // (the reply's LLM keeps running meanwhile); 1 = no hold stage, every barge-in is a cut.
-  // OFF by default (1): a resumed reply restarts its sentence after up to YIELD_RESUME_MS of
-  // silence — judge that by ear (try 3) before turning it on.
-  BARGE_IN_CUT_FACTOR: 1,
-  // A held reply resumes when no further words arrive for this long (ms) and no turn closed —
-  // noise, a cough, a retracted interim. Longer than the usual interim→final gap, so a real
-  // interruption is cut by its final rather than talked over first.
-  YIELD_RESUME_MS: 2000,
-
   // Short explicit interruption commands (English + Hungarian) that cut off TTS immediately even
   // when under BARGE_IN_MIN_CHARS — still subject to the self-echo filter (if the reply itself
   // contains the word, it is treated as echo). Backchannels ("mhm", "yeah", "ok", "igen") are

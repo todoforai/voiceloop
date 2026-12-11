@@ -29,10 +29,7 @@ export const VOICE_SYSMSG =
   'You are a helpful voice assistant. Your words are read aloud by TTS and the user\'s words arrive ' +
   'via STT — expect mis-hearings and interpret them charitably. Reply in one or two short sentences: ' +
   'plain words for the ear, no lists, no markdown, no emojis. Lead with the answer; skip preamble. ' +
-  'When a tool fits the request, call it right away instead of describing what you would do. ' +
-  '[CUT] marks where your reply was cut off: what the user heard last and what you had not said yet. ' +
-  'Never repeat the heard part. If their words only acknowledge or do not touch the unsaid part, say what ' +
-  'still matters of it in one fresh sentence; if they correct or redirect you, drop it.';
+  'When a tool fits the request, call it right away instead of describing what you would do.';
 
 const CDN = 'https://cdn.jsdelivr.net/npm/';
 
@@ -183,16 +180,12 @@ export class VoiceAgent {
   //     also bounds a turnDetector that never returns at all.
   //   `bargeInMinChars` — min transcribed NOVEL chars heard while speaking to count as a real
   //     barge-in; higher ignores short backchannels ("mhm","yeah"). Defaults live in tuning.js.
-  //   `cutNote(heard, answer)` — the history note recorded behind a reply the user cut ('' = none).
-  //     Default: the `[CUT]` line VOICE_SYSMSG explains; a host with its own persona and injected-
-  //     turn convention passes its own. Live context only: it says what THIS session's listener
-  //     missed, so it is not surfaced for persistence.
   //   `onEvent(e)` — the event tap: { type: 'state'|'stt'|'assistant'|'tool'|'vad'|'level'|'echo'|'error'|'diag', … }.
   constructor({ sysmsg = '', persona, model = '', llm, fetchFn, apiKey = '', llmUrl = '', maxTokens = TUNING.MAX_TOKENS,
                 tts, speed, sttLang = 'en', micDeviceId = '', sttProvider = 'webspeech', sttEotThreshold, sttOptions = {},
                 sttTokenUrl = '', getSttToken, sttUsageUrl = '', sttUrl = '', sttModel = '',
                 tools = {}, keyterms = [], preroll, prerollMs = TUNING.PREROLL_MS, vad = true, vadOptions = {}, turnDetector = null,
-                maxPauseMs = TUNING.MAX_PAUSE_MS, bargeInMinChars, cutNote: cutNoteFn = cutNote, audioIO = null, speakerGate = null, onEvent = () => {} } = {}) {
+                maxPauseMs = TUNING.MAX_PAUSE_MS, bargeInMinChars, audioIO = null, speakerGate = null, onEvent = () => {} } = {}) {
     // Host-supplied mic capture (React Native, Electron main, tests): `startCapture(onFrame)` delivers
     // 16 kHz mono Float32 frames (~256 ms) and resolves a handle with stop()/setMuted(). Replaces the
     // whole getUserMedia + AudioWorklet + Silero path — the bootstrap energy-VAD then runs for the
@@ -211,7 +204,6 @@ export class VoiceAgent {
     // Legacy `preroll` counted old 256 ms (4096-sample) chunks; prefer `prerollMs` (default 1000 ms).
     this.prerollMaxSamples = preroll !== undefined ? preroll * 4096 : Math.round(prerollMs * 16);
     this.useVad = vad; this.vadOptions = vadOptions;
-    this._cutNote = cutNoteFn; this._yieldFloor = 0; this._yieldText = ''; this._yieldScope = '';
     this.turnDetector = turnDetector; this._turnText = ''; this._turnClosing = false; this.maxPauseMs = maxPauseMs; this._bargeInMinChars = bargeInMinChars; this._maxPause = null;   // _bargeInMinChars undefined → live-read tuning.js (see getter)   // semantic end-of-turn hook + latest interim it judges + closing latch + hard max-pause failsafe
     this._prefetch = null; this._prefetchTimer = null;   // speculative LLM prefetch (see _startPrefetch)
     // STT is a pluggable provider (like tts/llm). The agent owns the mic+VAD and forwards
@@ -265,14 +257,10 @@ export class VoiceAgent {
         // the audible reply count as echo (misheard echo words land NEAR the reply's words — see
         // fuzzyHas) and contribute nothing, so echo that slipped past the ratio latch above still
         // can't cut the reply; real interruptions are novel words and fire exactly as before.
-        // TWO STAGES: the first novel words only HOLD the voice (_yield — the reply stays alive and
-        // resumes if they come to nothing); a stop word, or enough words that this is plainly a
-        // turn of its own, cuts it now. A real final in between cuts it through _runTurn.
-        if (this.state === 'speaking' && !this._echoRef) {
-          const novel = novelChars(interim, echoScope), min = this.bargeInMinChars;
-          if (novel >= min * TUNING.BARGE_IN_CUT_FACTOR || (Number.isFinite(min) && hasNovelStopWord(interim, echoScope))) this._onBargeIn();
-          else if (novel >= min && (this.tts.paused || novel > this._yieldFloor)) this._yield(interim, novel, echoScope);
-        }
+        if (this.state === 'speaking' && !this._echoRef && (
+          novelChars(interim, echoScope) >= this.bargeInMinChars ||
+          (Number.isFinite(this.bargeInMinChars) && hasNovelStopWord(interim, echoScope))
+        )) this._onBargeIn();
         // SPECULATIVE PREFETCH: the turn's end-of-turn debounce is dead time — the LLM request only
         // fires after it elapses, so its TTFT lands ON TOP. Instead, once the interim has been
         // stable for PREFETCH_MS (no new words), start generating NOW with the probable final text;
@@ -297,17 +285,14 @@ export class VoiceAgent {
       onFinal:   (text, ms) => {
         clearTimeout(this._prefetchTimer); this._prefetchTimer = null;   // the turn is closing — no new speculation may start behind it
         this._turnText = ''; this._turnClosing = false;   // turn fully finalized: clear interim + the closing latch
-        this._yieldFloor = 0;                              // …and with it the words a resumed reply was already held for
         // Take + clear the echo latch UNCONDITIONALLY (even for the empty finals below) — a
         // leftover latch must never leak into the next STT turn and swallow a real utterance.
-        // A HELD reply: the interim that held it looked novel, so the latch is clear — judge the
-        // final against what was audible at the hold (an STT correcting itself back to our echo).
-        const echoRef = this._echoRef || (this.tts.paused ? this._yieldScope : '');
+        const echoRef = this._echoRef;
         this._echoRef = '';
         // Empty finalization (the STT closed the turn but transcribed nothing — e.g. only the AI's
         // own echo or noise was force-ended): it still clears the closing latch above (so we never
         // wedge waiting on a non-empty onFinal), but it's not a user turn — don't emit/reply.
-        if (!text.trim()) { this._dropPrefetch(); this._unyield(); return; }   // empty close (noise/echo force-end) — the speculation has no turn to serve, a held reply goes on
+        if (!text.trim()) { this._dropPrefetch(); return; }   // empty close (noise/echo force-end) — the speculation has no turn to serve
         // A turn latched as self-echo (see onPartial): drop it ONLY if the WHOLE final is a strong
         // match against the reply it echoed — a mixed turn (real user words + echo tail) is kept as
         // a user turn. minHits scales with the final's own length (capped at 3): fast-endpointing
@@ -317,7 +302,6 @@ export class VoiceAgent {
         // under acoustic coupling that's overwhelmingly echo. Surfaced as 'echo' for diagnostics.
         if (echoRef && isSelfEcho(text, echoRef, { window: Infinity, minHits: Math.min(3, wordsOf(text).length) })) {
           this._dropPrefetch();   // the speculation was fed by our own echo — never answer it
-          this._unyield();
           this.onEvent({ type: 'echo', text }); return;
         }
         this.onEvent({ type: 'stt', turnComplete: true, text, ms });
@@ -550,7 +534,6 @@ export class VoiceAgent {
 
   stop() {
     this._closed = true; this._abort?.abort(); this.tts.stop?.(); this._dropPrefetch();
-    clearTimeout(this._yieldTimer); this._yieldFloor = 0;
     clearTimeout(this._maxPause); this._turnText = ''; this._turnClosing = false; this._echoRef = ''; this._prevReplyText = ''; this._replyEcho = '';
     // Clear the echo grace window: a resume within ECHO_GRACE_MS of the last reply must not judge
     // the user's fresh opening words against a reply that stopped playing before the pause.
@@ -754,7 +737,7 @@ export class VoiceAgent {
     await Promise.allSettled([...this._heldPushes]);
     if (this._closed || this._held) return;
     const last = this.history[this.history.length - 1];
-    if (!last || last.role !== 'user' || last === this._cutMsg) return;   // a cut note is context, not a turn to answer
+    if (!last || last.role !== 'user') return;
     await this._runTurn('');   // '' = no new utterance; reply over the accumulated held history (revalidated in _runTurn)
   }
 
@@ -1168,14 +1151,13 @@ export class VoiceAgent {
     // Both history and the EVENT use the raw prefix of `answer` (the host's full.slice(text.length)
     // tail aligns). keepFull/normal-finish → whole answer (no tail); a barge-in → the heard prefix
     // solid + the unspoken remainder dimmed, showing exactly where TTS got.
-    const kept = signal.keepFull ? answer : rawPrefix(spoken);
+    // A cut lands mid-word (the cursor is a time→text estimate): a half-voiced word was not heard, so
+    // history ends on the last WHOLE word — the model goes on as if exactly that much had been said.
+    const wholeWords = (p) => p.length < answer.length && /\S/.test(answer[p.length]) && /\S$/.test(p) ? p.replace(/\S+$/, '') : p;
+    const kept = signal.keepFull ? answer : wholeWords(rawPrefix(spoken));
     record(kept.length);
     if (kept) {
       this.onEvent({ type: 'assistant', text: kept, full: answer, final: true, turn });
-      // Cut mid-reply: say so, right behind the heard prefix — otherwise the model reads its own
-      // truncated sentence as finished and can neither continue it nor know what the user missed.
-      const note = signal.aborted && !signal.keepFull ? this._cutNote(kept, answer) : '';
-      if (note) this.history.push(this._cutMsg = { role: 'user', content: note });
     } else if (answer) {
       // Interrupted before anything was heard (nothing voiced yet): drop the streamed draft so the
       // transcript doesn't keep a dangling unfinished bubble. Empty text → host clears the draft.
@@ -1228,32 +1210,6 @@ export class VoiceAgent {
     this._abort?.abort();              // stop LLM
     this.tts.stop?.();                 // stop TTS (tts.speak resolves with the heard prefix)
     this._set('listening');
-  }
-
-  // Barge-in, stage one: the user's first words over the reply. Hold the voice but keep the reply
-  // alive (the LLM keeps streaming, so a later cut knows the whole unsaid remainder) until those
-  // words turn out to be a turn — its final supersedes the reply (_runTurn), or it grows past the
-  // cut threshold (onPartial) — or nothing: an empty/echo final, or silence for YIELD_RESUME_MS,
-  // and the reply goes on from the sentence it was held in. While held, every CHANGED interim
-  // re-arms the wait (the STT is still hearing something). Once resumed on the timer, the words it
-  // waited for — still sitting in the open STT turn — don't hold it again, only more of them do
-  // (_yieldFloor, until that turn closes). A TTS that can't hold (no pause()) cuts as before.
-  _yield(interim, novel, echoScope) {
-    if (!this.tts.paused) {
-      if (!this.tts.pause?.()) return this._onBargeIn();
-      this._yieldScope = echoScope; this._yieldText = '';
-      this.onEvent({ type: 'diag', diag: 'yield' });
-    }
-    if (interim === this._yieldText) return;
-    this._yieldText = interim;
-    clearTimeout(this._yieldTimer);
-    this._yieldTimer = setTimeout(() => { this._yieldFloor = novel; this._unyield(); }, TUNING.YIELD_RESUME_MS);
-  }
-  _unyield() {
-    clearTimeout(this._yieldTimer);
-    if (!this.tts.paused) return;      // the held reply was cut or ended meanwhile
-    this.tts.resume();
-    this.onEvent({ type: 'diag', diag: 'resume' });
   }
 
   // VAD heard end-of-speech. The detector decides if the turn is truly OVER (commit) or the user just
@@ -1565,18 +1521,6 @@ export function novelChars(heard, reply) {
   for (const w of wordsOf(heard)) if (!rw.length || !fuzzyHas(rw, w)) n += w.length;
   return n;
 }
-// Where a reply was cut: the last words that were voiced and the text that never was (both
-// bounded — it is context, not a transcript). null when nothing was left unsaid.
-export function cutPoint(heard, answer) {
-  const unsaid = answer.slice(heard.length).trim(), tail = heard.trim();
-  if (!unsaid) return null;
-  return { heard: tail.length > 120 ? `…${tail.slice(-120)}` : tail, unsaid: unsaid.length > 400 ? `${unsaid.slice(0, 400)}…` : unsaid };
-}
-// The default model-facing note for it (VOICE_SYSMSG explains the tag).
-export function cutNote(heard, answer) {
-  const at = cutPoint(heard, answer);
-  return at ? `[CUT] Your reply was cut off. Heard up to: "${at.heard}". Not said: "${at.unsaid}"` : '';
-}
 // Short explicit interruption word ("stop", "wait", "no", "várj", "állj", …) not attributable to
 // the reply being spoken — lets crisp 1-word commands cut off TTS without letting backchannels in.
 export function hasNovelStopWord(heard, reply, stopWords = TUNING.BARGE_IN_STOP_WORDS) {
@@ -1819,7 +1763,7 @@ export class StreamingTTS {
   // SO FAR across the whole reply — drives the host's live "spoken cursor".
   constructor(voiceId, speed = 1.0) { this.voiceId = voiceId; this.speed = speed; this._audio = null; this._onProgress = null;
     this._tape = null; this._speaking = false; this._seekTarget = null; this._seekPending = false; this._curIdx = -1;
-    this._synthQ = Promise.resolve(); this._preClip = null; this._paused = false; this._pauseHit = false; this._halt = false; this._resumeWake = null; }
+    this._synthQ = Promise.resolve(); this._preClip = null; }
 
   // Serialize EVERY synth through one instance-level queue: a single ONNX session cannot run two
   // predict()s, and presynth() below may fire while a previous reply's chain is still draining.
@@ -1873,7 +1817,6 @@ export class StreamingTTS {
     // A tap or barge-in during decode has no clip to act on yet — honor it now, before we start audio.
     if (signal?.aborted) return { reason: 'abort', heard: prefix + sliceNw(text, startNw) };
     if (this._seekPending) return { reason: 'seek', heard: prefix + sliceNw(text, startNw) };
-    if (this._paused || this._halt) return { reason: 'pause', heard: prefix + sliceNw(text, startNw) };
     // Now ensure the context can actually run; resume() must happen in/after a gesture (unlockAudio).
     // Bound it so a policy-blocked resume can't hang the turn forever — if it won't run, surface it.
     if (ctx.state !== 'running') {
@@ -1903,14 +1846,13 @@ export class StreamingTTS {
     catch (e) { throw new Error(`Audio decode: ${e?.message || e}`); }
     if (signal?.aborted) return { reason: 'abort', heard: prefix + sliceNw(text, startNw) };
     if (this._seekPending) return { reason: 'seek', heard: prefix + sliceNw(text, startNw) };
-    if (this._paused || this._halt) return { reason: 'pause', heard: prefix + sliceNw(text, startNw) };
     const dur = src.duration;
     return this._awaitClip(src.start(startNw > 0 ? (startNw / (nw(text) || 1)) * dur : 0), text, signal, prefix, startNw, dur);
   }
 
   // Drive one started clip to a settled {reason, heard}: abort/seek/ended + the spoken-cursor ticks.
   _awaitClip(clip, text, signal, prefix, startNw, dur) {
-    this._audio = clip; this._pauseHit = false;
+    this._audio = clip;
     return new Promise((resolve) => {
       // Proportional position in NON-WHITESPACE space (the same domain seek() uses) → slice `text` to that
       // many non-whitespace chars, so a seek to nw-index N lands the cursor exactly on N.
@@ -1929,7 +1871,7 @@ export class StreamingTTS {
       const onAbort = () => { clip.pause(); finish('abort'); };           // barge-in wins over a pending seek
       // Natural end → onended; stop()/seek() pause() → onpause. A pending seek flag distinguishes a
       // reposition from a real interruption; abort got there first if it fired.
-      clip.onpause = () => finish(signal?.aborted ? 'abort' : this._seekPending ? 'seek' : this._pauseHit ? 'pause' : 'abort');   // a barge-in (signal) that races a pending seek or a hold must still win → 'abort'
+      clip.onpause = () => finish((this._seekPending && !signal?.aborted) ? 'seek' : 'abort');   // a barge-in (signal) that races a pending seek must still win → 'abort'
       clip.onended = () => finish('ended');
       signal?.addEventListener('abort', onAbort);
       if (signal?.aborted) return onAbort();                              // aborted between start() and listener
@@ -1992,7 +1934,6 @@ export class StreamingTTS {
     // touches shared state re-checks that it's still the current generation.
     const gen = this._speakGen = (this._speakGen || 0) + 1;
     const current = () => gen === this._speakGen && !signal?.aborted;
-    this._paused = false; this._halt = false;
     let nwTotal = 0, streamErr = null, streamDone = false, wake = null;
     // Single waiter slot; woken when the tape grows, the stream ends, OR we abort — so a consumer
     // parked in awaitEntry() never hangs past an abort/barge-in even if the LLM stream is slow to react.
@@ -2049,11 +1990,6 @@ export class StreamingTTS {
       if (streamErr) throw streamErr;
     };
 
-    // Parked by pause(): wait for resume(), stop() or the abort.
-    const held = async () => {
-      while (this._paused && !signal?.aborted) await Promise.race([new Promise((r) => { this._resumeWake = r; }), ...(aborted ? [aborted] : [])]);
-    };
-
     let idx = 0, startNw = 0, heardMax = 0;
     // A tap that lands while we're awaiting (synthesis or the LLM stream) has no clip to pause, so it
     // only sets _seekTarget — honor it at the next safe point. Returns true if it moved the playhead.
@@ -2084,9 +2020,8 @@ export class StreamingTTS {
         const buf = await (aborted ? Promise.race([e.blobP, aborted]) : e.blobP);
         // Barge-in while this clip was mid-synth: the abort cancels the synth fetch, which rejects with
         // AbortError ("signal is aborted without reason"). That's the cancellation we asked for, not a
-        // failed render — stop quietly, exactly like an abort during playback. stop() on a held
-        // reply ends it the same way (_halt: there is no playing clip left for it to cut).
-        if (signal?.aborted || this._halt) break;
+        // failed render — stop quietly, exactly like an abort during playback.
+        if (signal?.aborted) break;
         // A clip that failed to RENDER is a voice problem, not an answer problem: the model already
         // produced this text and the user is already reading it. Throwing here abandoned every
         // REMAINING sentence — the reply went silent partway through and speak() resolved with only
@@ -2100,7 +2035,6 @@ export class StreamingTTS {
           idx++; startNw = 0; continue;
         }
         if (takePending()) continue;                            // a tap during synth/stream gap → reposition
-        if (this._paused) { await held(); continue; }           // held → wait, then re-check abort/stop/seek before voicing
         this._curIdx = idx;
         const prefix = tape.slice(0, idx).map(x => x.text).join(' ') + (idx ? ' ' : '');
         this._seekPending = false; this._seekTarget = null;     // the clip about to play owns the seek channel
@@ -2109,7 +2043,6 @@ export class StreamingTTS {
         heardMax = Math.max(heardMax, nw(heard));               // monotonic: a backward replay never un-hears
         if (reason === 'abort' || signal?.aborted) break;        // real barge-in → stop, record heard
         if (reason === 'seek') { idx = this._seekTarget.idx; startNw = this._seekTarget.startNw; this._seekPending = false; this._seekTarget = null; continue; }
-        if (reason === 'pause') { startNw = 0; continue; }       // held mid-clip (or while it was loading) → on resume re-voice this sentence from its start (a buffer source can't continue in place, and a sentence restart sounds natural)
         idx++; startNw = 0;                                      // natural end → next sentence
       }
     } finally {
@@ -2131,29 +2064,10 @@ export class StreamingTTS {
       else { await produce.catch(() => {}); await this._synthQ.catch(() => {}); }
       this._ttsWake = null;
       this._speaking = false; this._tape = null; this._seekTarget = null; this._seekPending = false; this._curIdx = -1;
-      this._paused = false; this._pauseHit = false; this._halt = false; this._resumeWake = null;
     }
     return sliceNw(tape.map(x => x.text).join(' '), heardMax);   // heard prefix in non-whitespace space
   }
-  // A held reply has no playing clip for stop() to cut — _halt ends it at the consumer's next check.
-  stop() { this._seekPending = false; this._seekTarget = null; this._halt = this._paused; this.resume(); try { this._audio?.pause(); } catch {} }
-
-  // HOLD the voice without ending the reply (barge-in stage one, see VoiceAgent._yield): the clip
-  // stops, speak() stays parked — the producer keeps taping ahead — and resume() re-voices the held
-  // sentence from its start. stop()/abort end a held reply like a playing one. False when there is
-  // no reply to hold.
-  pause() {
-    if (!this._speaking) return false;
-    if (!this._paused) {
-      this._paused = true;
-      // _pauseHit: THIS stop of the playing clip is a hold — its (async) onpause must read 'pause'
-      // even if resume() has already cleared _paused by the time it fires.
-      if (this._audio && !this._audio.paused) { this._pauseHit = true; try { this._audio.pause(); } catch {} }
-    }
-    return true;
-  }
-  get paused() { return this._paused; }
-  resume() { this._paused = false; const wake = this._resumeWake; this._resumeWake = null; wake?.(); }
+  stop() { this._seekPending = false; this._seekTarget = null; try { this._audio?.pause(); } catch {} }
 
   // Move the playhead to a position in the whole reply (a non-whitespace char count — the same
   // whitespace-invariant key the host's cursor uses, so the rendered answer and the clips agree
