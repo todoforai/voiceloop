@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="hu"><head><meta charset="utf-8"><title>voiceloop — cut test</title>
+<style>body{font:15px/1.5 system-ui;max-width:760px;margin:1.5rem auto;padding:0 1rem}
+#talk{font-size:1.05rem;padding:.5rem 1.4rem;border-radius:2rem;border:1px solid #888;cursor:pointer}
+#talk.on{background:#e33;color:#fff}.msg{margin:.6rem 0}.user{color:#06c}.agent .unspoken{color:#aaa}
+pre{background:#111;color:#0f0;padding:.6rem;font-size:11px;white-space:pre-wrap;max-height:320px;overflow:auto}</style></head>
+<body>
+<h1>cut test</h1>
+<p><button id="talk">Start talking</button> <span id="state">idle</span></p>
+<div id="log"></div>
+<h3>history</h3><pre id="hist">—</pre>
+<script type="module">
+import { VoiceAgent, unlockAudio } from '../src/index.js';
+const $ = (id) => document.getElementById(id);
+const { apiKey } = await (await fetch('/key')).json();
+const { ElevenLabsTTS } = await import('../src/tts-elevenlabs.js');
+let userEl = null, agentEl = null;
+const bubble = (cls) => { const el = document.createElement('div'); el.className = `msg ${cls}`; $('log').append(el); return el; };
+const dump = () => { $('hist').textContent = JSON.stringify(agent.history, null, 1); };
+const agent = new VoiceAgent({
+  llmUrl: '/v1/chat/completions', model: 'fake', sttLang: 'hu',
+  tts: new ElevenLabsTTS({ apiKey, languageCode: 'hu' }),
+  persona: 'Te egy tömör, barátságos hangasszisztens vagy.',
+  onEvent: (e) => {
+    if (e.type === 'state') $('state').textContent = e.state;
+    else if (e.type === 'stt') {
+      userEl ??= bubble('user'); $('log').append(userEl);
+      userEl.textContent = e.turnComplete ? e.text : `${e.committed ?? ''} ${e.text}`.trim();
+      if (e.turnComplete) { userEl = null; dump(); }
+    } else if (e.type === 'assistant') {
+      const full = e.full ?? e.text;
+      if (!full) { agentEl?.remove(); agentEl = null; return; }
+      agentEl ??= bubble('agent'); agentEl.innerHTML = ''; agentEl.append(e.text);
+      if (full.length > e.text.length) { const r = document.createElement('span'); r.className = 'unspoken'; r.textContent = full.slice(e.text.length); agentEl.append(r); }
+      if (e.final) { agentEl = null; dump(); }
+    } else if (e.type === 'error') bubble('user').textContent = `⚠ ${e.error}`;
+  },
+});
+const setBtn = (on) => { $('talk').textContent = on ? 'Stop' : 'Start talking'; $('talk').classList.toggle('on', on); };
+$('talk').onclick = async () => {
+  if (agent.state === 'idle') { unlockAudio(); setBtn(true); try { await agent.start(); } catch {} if (agent.state === 'idle') setBtn(false); }
+  else { agent.stop(); setBtn(false); }
+};
+window.agent = agent;
+</script></body></html>
