@@ -1704,3 +1704,20 @@ test('BARGE-IN: a reply cut mid-word is recorded up to the last whole word', asy
   const fin = events.filter((e) => e.type === 'assistant' && e.final).at(-1);
   assert.equal(fin.full.slice(fin.text.length), 'Second part.', 'the unsaid tail still aligns for the host');
 });
+
+test('stopListening releases capture and restarting does not interrupt an active reply', async () => {
+  let stopped = 0;
+  const audioIO = { startCapture: async () => ({ stop: () => stopped++ }) };
+  const { agent } = makeAgent({ opts: { audioIO } });
+  agent.stt = { open() {}, close() {} };
+  await agent.start();
+  agent._set('speaking');
+  const turn = agent._abort = new AbortController();
+  agent.stopListening();
+  assert.equal(stopped, 1);
+  assert.equal(agent.state, 'speaking');
+  await agent.start();
+  assert.equal(agent.state, 'speaking');
+  assert.equal(turn.signal.aborted, false);
+  agent.destroy();
+});

@@ -270,6 +270,7 @@ export class VoiceAgent {
   pushToolRecord(name: string, args?: Record<string, unknown>, result?: unknown): void;
   /** Mute/unmute the mic (disables the stream's audio tracks → silence to VAD+STT); keeps the pipeline live. */
   setMuted(muted: boolean): void;
+  stopListening(): void;
   /** Mute/unmute the AI's spoken output (TTS): the reply still streams as text but is never voiced. */
   setTtsMuted(muted: boolean): void;
   /** Move the playhead to a position in the current reply (non-whitespace char count) and play forward

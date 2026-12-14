@@ -362,6 +362,10 @@ export class VoiceAgent {
   // `deviceId` pins the mic to listen on — enumerate inputs host-side via
   // navigator.mediaDevices.enumerateDevices() and pass the chosen audioinput's deviceId; omit
   // for the browser default. Start-time choice — switching means stop() + start(id).
+  _listeningUnlessReplying() {
+    if (this.state !== 'thinking' && this.state !== 'speaking') this._set('listening');
+  }
+
   async start(deviceId = this.micDeviceId) {
     this._closed = false;
     // A self-capturing STT (browser Web Speech API) OWNS the whole audio path: its own mic + its own
@@ -377,7 +381,7 @@ export class VoiceAgent {
     // start (measured 5.4–10.2s to first audio, vs 637ms on the warmed pipeline path).
     if (this.stt.selfCapture) {
       this.stt.open?.();
-      if (!this._closed) this._set('listening');
+      if (!this._closed) this._listeningUnlessReplying();
       const gen = ++this._pipelineGen;
       setTimeout(() => { if (gen === this._pipelineGen && !this._closed) this.tts.warm?.().catch(() => {}); }, TUNING.TTS_WARM_DELAY_MS);
       return;
@@ -399,7 +403,7 @@ export class VoiceAgent {
       this._vad?.start();
       this.stt.open?.();   // re-open the STT socket (stop() closed it) so the first utterance doesn't pay a cold connect
       this.tts.warm?.().catch(() => {});
-      this._set('listening');
+      this._listeningUnlessReplying();
       return;
     }
     // Cold build: a different mic (or first start / post-destroy) — drop any half-built warm pipeline first.
@@ -414,7 +418,7 @@ export class VoiceAgent {
     // gen (+ _closed) guard the async build: a rapid re-click / device switch bumps _pipelineGen and a
     // stop/destroy sets _closed, so a slow getUserMedia that resolves into a superseded/stopped session
     // tears its own stream down instead of wiring a stale mic into a dead pipeline.
-    this._set('listening');
+    this._listeningUnlessReplying();
     (async () => {
       let stream;
       try {
@@ -512,11 +516,11 @@ export class VoiceAgent {
     if (this._capture) {   // warm resume — capture kept alive across stop()
       this._capture.setMuted?.(this._muted);
       this.stt.open?.(); this.tts.warm?.().catch(() => {});
-      this._set('listening');
+      this._listeningUnlessReplying();
       return;
     }
     const gen = ++this._pipelineGen;
-    this._set('listening');
+    this._listeningUnlessReplying();
     let cap;
     try { cap = await this.audioIO.startCapture((f32) => { if (gen === this._pipelineGen && !this._closed) this._onCapture(f32); }); }
     catch (e) { if (gen === this._pipelineGen) { this.stop(); this.onEvent({ type: 'error', error: e?.message || 'Microphone access failed' }); } return; }
@@ -531,6 +535,18 @@ export class VoiceAgent {
   // True once the pipeline has been torn down (stop() / a fatal STT error). The host reconciles its
   // own "running" flag against this after an error so a self-stopped agent isn't treated as live.
   get closed() { return this._closed; }
+
+  // Release capture without aborting a typed or spoken reply, playback or tools.
+  stopListening() {
+    ++this._pipelineGen;
+    this._dropPrefetch();
+    clearTimeout(this._maxPause); this._turnText = ''; this._turnClosing = false;
+    this._preroll = []; this._prerollSamples = 0; this._wasSpeaking = this._speaking = false;
+    this._bsSpeechSamples = this._bsSilenceSamples = 0;
+    this.stt.close();
+    this._teardownPipeline();
+    if (this.state === 'listening') this._set('idle');
+  }
 
   stop() {
     this._closed = true; this._abort?.abort(); this.tts.stop?.(); this._dropPrefetch();
