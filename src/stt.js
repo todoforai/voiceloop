@@ -740,6 +740,17 @@ export function makeSonioxSTT(opts) {
   const usage = makeUsageReporter(sttUsageUrl, apiKey, 'soniox', { model }, opts.fetchFn);
   const OUTBOX_MAX_SAMPLES = 32000;   // ~2s preroll across the token mint + handshake (see Deepgram)
 
+  // Soniox caps a stream at 300 minutes of audio, not wall time. Leave ten minutes
+  // to find a quiet boundary. Check local PCM too: server tokens can lag speech.
+  const rotateAfter = 290 * 60 * 16000;
+  let sentSamples = 0, quietSamples = 0;
+  const retire = () => {
+    const old = ws;
+    ws = null; // ignore late frames and close errors; feed reopens through the usual outbox
+    clearInterval(keepalive); keepalive = null;
+    speakerGate?.endStream?.('socket_close');
+    old.close();
+  };
   const sendAudio = (i16) => {
     if (!ws || ws.readyState !== 1) {
       outbox.push(i16); outboxSamples += i16.length;
@@ -748,6 +759,7 @@ export function makeSonioxSTT(opts) {
     }
     ws.send(i16.buffer.slice(i16.byteOffset, i16.byteOffset + i16.byteLength));
     speakerGate?.pushSent(i16);   // token start_ms/end_ms count from this socket's first sent sample
+    sentSamples += i16.length;
     usage.add(i16.length);
   };
   const resetText = () => { finalText = ''; tail = ''; lastInterim = ''; turnStart = 0; gated = []; };
@@ -811,6 +823,7 @@ export function makeSonioxSTT(opts) {
       let opened = false;   // server has answered → session is live (see reportClose)
       sock.onopen = () => {
         if (sock !== ws) return;
+        sentSamples = quietSamples = 0;
         const config = {
           model, audio_format: 'pcm_s16le', sample_rate: 16000, num_channels: 1,
           enable_endpoint_detection: true,
@@ -841,6 +854,15 @@ export function makeSonioxSTT(opts) {
         opened = true;
         const m = JSON.parse(ev.data);
         if (m.error_code || m.error_message) {
+          // Some endpoints report the duration limit as a generic 400. Never swallow
+          // other invalid requests (bad config would otherwise reconnect forever).
+          if (m.error_type === 'max_duration_reached' ||
+              (m.error_type === 'invalid_request' && /^Audio is too long\.?$/i.test(m.error_message?.trim()))) {
+            retire();
+            if (held || (finalText + tail).trim() || awaitingFinal) closeTurn(true, 'duration');
+            endDrain();
+            return;
+          }
           const msg = `${m.error_type || m.error_code || 'error'}: ${m.error_message || ''}`;
           const code = +m.error_code, fatal = sonioxFatal(code, m.error_type);
           (fatal ? console.error : console.warn)('Soniox error msg', m);
@@ -885,6 +907,10 @@ export function makeSonioxSTT(opts) {
     nativeEOT: true,    // `<end>` token → unsolicited onFinal closes the turn
     open() { if (!isClosed() && (!ws || ws.readyState >= 2)) open(); },
     feed(i16) {
+      if (ws?.readyState === 1 && sentSamples >= rotateAfter && !isClosed()) {
+        quietSamples = i16.some(x => Math.abs(x) > 500) ? 0 : quietSamples + i16.length;
+        if (quietSamples >= 2 * 16000 && !held && !awaitingFinal && !drainDone && !(finalText + tail).trim()) retire();
+      }
       if (!isClosed() && (!ws || ws.readyState >= 2)) open();
       sendAudio(i16); audioSinceFinal = true;
     },

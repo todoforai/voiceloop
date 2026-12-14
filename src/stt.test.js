@@ -662,6 +662,49 @@ test('soniox: reconnect wipes the old stream\'s locked tokens and ignores the st
   stt.close();
 }));
 
+test('soniox: rotate after 290 minutes at a quiet boundary, buffering the next frame', () => withStubs(async () => {
+  const { stt, ws, frame } = await makeSX();
+  const old = ws();
+  // Simulate the sample count without allocating 531 MiB of silence.
+  stt.feed({ length: 290 * 60 * 16000, buffer: frame.buffer, byteOffset: 0, byteLength: frame.byteLength });
+  toks(old, tok('hello', false));
+  stt.feed(new Int16Array(32000));
+  assert.equal(old.readyState, 1);
+  toks(old, tok('hello', true), tok('<end>', true));
+  stt.feed(new Int16Array(1600).fill(2000));
+  assert.equal(old.readyState, 1);
+  stt.feed(new Int16Array(32000));
+  stt.feed(frame);
+  await new Promise(r => setTimeout(r, 0));
+  assert.notEqual(ws(), old);
+  ws().onopen();
+  assert.equal(ws().sent.at(-1).byteLength, frame.byteLength);
+  stt.close();
+}));
+
+test('soniox: recover from Audio is too long, but not other invalid requests', () => withStubs(async () => {
+  const errors = [], finals = [];
+  const stt = makeSonioxSTT({ apiKey: 'k', sttTokenUrl: 'http://x/t', isClosed: () => false,
+    onPartial() {}, onFinal: t => finals.push(t), onFatal: e => errors.push(e), onError: e => errors.push(e) });
+  const connect = async () => {
+    stt.feed(new Int16Array(160));
+    await new Promise(r => setTimeout(r, 0));
+    FakeWS.last.onopen();
+    return FakeWS.last;
+  };
+  const old = await connect();
+  toks(old, tok('before', true));
+  old.recv({ error_code: 400, error_type: 'invalid_request', error_message: 'Audio is too long.' });
+  const next = await connect();
+  assert.notEqual(old, next);
+  toks(next, tok('after', true), tok('<end>', true));
+  assert.deepEqual(finals, ['before', 'after']);
+  assert.deepEqual(errors, []);
+  next.recv({ error_code: 400, error_type: 'invalid_request', error_message: 'Bad config' });
+  assert.deepEqual(errors, ['STT invalid_request: Bad config']);
+  stt.close();
+}));
+
 test('soniox: a 4xx error (auth/balance) is fatal, 429/5xx are not', () => withStubs(async () => {
   const errs = [], fatals = [];
   const stt = makeSonioxSTT({
