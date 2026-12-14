@@ -327,6 +327,7 @@ export class VoiceAgent {
     // generator replaces it entirely.
     this.llm = llm || makeOpenAILLM({ llmUrl, apiKey, model, maxTokens, tools: this.tools, fetchFn });
     this.history = [];
+    this._listeningEnabled = false;
     this.state = 'idle';           // idle | listening | thinking | speaking
     this._abort = null;            // aborts the in-flight LLM
     this._replySeq = 0;            // bumped per reply-generating turn; a queued turn drops itself if a newer one exists
@@ -367,6 +368,7 @@ export class VoiceAgent {
   }
 
   async start(deviceId = this.micDeviceId) {
+    this._listeningEnabled = true;
     this._closed = false;
     // A self-capturing STT (browser Web Speech API) OWNS the whole audio path: its own mic + its own
     // end-of-turn. It needs NO agent pipeline — no getUserMedia, AudioWorklet, preroll or Silero VAD.
@@ -538,6 +540,7 @@ export class VoiceAgent {
 
   // Release capture without aborting a typed or spoken reply, playback or tools.
   stopListening() {
+    this._listeningEnabled = false;
     ++this._pipelineGen;
     this._dropPrefetch();
     clearTimeout(this._maxPause); this._turnText = ''; this._turnClosing = false;
@@ -549,6 +552,7 @@ export class VoiceAgent {
   }
 
   stop() {
+    this._listeningEnabled = false;
     this._closed = true; this._abort?.abort(); this.tts.stop?.(); this._dropPrefetch();
     clearTimeout(this._maxPause); this._turnText = ''; this._turnClosing = false; this._echoRef = ''; this._prevReplyText = ''; this._replyEcho = '';
     // Clear the echo grace window: a resume within ECHO_GRACE_MS of the last reply must not judge
@@ -660,7 +664,12 @@ export class VoiceAgent {
   // each utterance so editing it (with HMR) applies to the in-flight session; an explicit value is fixed.
   get bargeInMinChars() { return this._bargeInMinChars ?? TUNING.BARGE_IN_MIN_CHARS; }
 
-  _set(s) { this.state = s; this.onEvent({ type: 'state', state: s }); }
+  _set(s) {
+    // Reply, replay and interrupt all return to listening only if capture is still armed.
+    if (s === 'listening' && !this._listeningEnabled) s = 'idle';
+    this.state = s;
+    this.onEvent({ type: 'state', state: s });
+  }
 
   // List the TTS voices for a picker (if the active TTS supports it): [{ id, name, language }].
   listVoices() { return this.tts.voices ? this.tts.voices() : Promise.resolve([]); }

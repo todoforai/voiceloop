@@ -45,6 +45,7 @@ function makeAgent(over = {}) {
     onEvent: (e) => events.push(e),
     ...over.opts,
   });
+  agent._listeningEnabled = true; // These tests inject microphone events without opening a device.
   return { agent, tts, events };
 }
 
@@ -1719,5 +1720,10 @@ test('stopListening releases capture and restarting does not interrupt an active
   await agent.start();
   assert.equal(agent.state, 'speaking');
   assert.equal(turn.signal.aborted, false);
+  agent.stopListening();
+  agent.interrupt();
+  assert.equal(agent.state, 'idle');
+  await agent.start();
+  assert.equal(agent.state, 'listening');
   agent.destroy();
 });
