@@ -1,5 +1,10 @@
 # voiceloop
 
+[![npm version](https://img.shields.io/npm/v/@todoforai/voiceloop)](https://www.npmjs.com/package/@todoforai/voiceloop)
+[![npm downloads](https://img.shields.io/npm/dm/@todoforai/voiceloop)](https://www.npmjs.com/package/@todoforai/voiceloop)
+[![Tests](https://github.com/todoforai/voiceloop/actions/workflows/test.yml/badge.svg)](https://github.com/todoforai/voiceloop/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **The fastest voice agent loop in the browser**
 
 ### ▶︎ [Try the live demo](https://todoforai.github.io/voiceloop/) — no keys, no install, runs in your tab
@@ -322,6 +327,10 @@ npm test        # no browser needed
 ```
 
 The suite locks in turn serialization, hold/release semantics, tool dedup, self-echo classification, prefetch adoption rules, tape seeking, and each STT provider's turn-boundary state machine.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and pull-request guidelines, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations. For security reports, see [SECURITY.md](SECURITY.md).
 
 ## License
 
