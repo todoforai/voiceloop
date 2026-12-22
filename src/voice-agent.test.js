@@ -520,6 +520,31 @@ test('SELF-ECHO: words ahead of the lagging cursor still latch (clip-bounded sco
     await finish();
   }));
 
+test('SELF-ECHO: a final with NO partial before it (Soniox: word + <end> in one message) is judged too', () =>
+  withSttAgent(async ({ agent, tts, events, stt, finish }) => {
+    const hist = agent.history.length, before = tts.stopped;
+    stt.onFinal('Reply.', 100);                             // first word of the reply, never seen as a partial
+    await settle();
+    assert.equal(agent.history.length, hist, 'unlatched echo final is not a user turn');
+    assert.equal(tts.stopped, before, 'and does not cut the reply');
+    assert.ok(events.some((e) => e.type === 'echo'));
+    stt.onFinal('make me a page please', 200);              // one word the reply lacks → the user
+    for (let i = 0; i < 5; i++) await settle();
+    assert.equal(tts.stopped, before + 1, 'a final with a novel word is still a turn');
+    await finish();
+  }));
+
+test('SELF-ECHO: numerals and hums match however the STT spells them', () => {
+  const reply = 'Mhm. Három fiók van bejelentkezve.';       // real car session, 2026-12-22
+  const final = (t) => isSelfEcho(t, reply, { window: Infinity });
+  assert.equal(final('3 fiúk van.'), true);
+  assert.equal(final('3 fiúk.'), true);
+  assert.equal(final('Ühüm.'), true);
+  assert.equal(final('5 fiók.'), false, 'a different number is a correction, not echo');
+  assert.equal(isSelfEcho('Stop.', 'The next step is ready.'), false, 'a command is never a near-miss of a reply word');
+  assert.equal(isSelfEcho('Ühüm.', 'Kész van.'), false, 'a hum the reply did not contain is the user');
+});
+
 test('SELF-ECHO: a barged-in reply clamps the echo reference to the HEARD prefix', async () => {
   // TTS reports the whole clip as scope while playing, but speak() resolves with only the heard
   // prefix (barge-in). The clip-bounded reference must be clamped back: the unspoken remainder

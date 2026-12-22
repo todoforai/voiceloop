@@ -243,16 +243,8 @@ export class VoiceAgent {
         //     STT latency means echo can land just after the reply finished (while 'listening'),
         //     and it must still be latched or its final becomes a user turn the agent then answers.
         //     Bounded so the user quoting the reply a while later can never be judged echo.
-        const inEchoWindow = this.state === 'speaking' || Date.now() - this._replyDoneAt < ECHO_GRACE_MS;
-        // Echo scope: the CURRENT reply's audible prefix PLUS, within the grace window, the PREVIOUS
-        // reply's (see _prevReplyText). A new turn clears _replyText before its audio starts, but on
-        // speakers the OLD reply's echo tail is still in flight (acoustic delay + STT latency) — with
-        // only the cleared reference those words looked novel and barged in on the new reply,
-        // cascading self-interruptions. Word-set matching makes concatenating the two safe.
-        const cur = this._replyEcho || this._replyText;
-        const prevTail = Date.now() - this._replyDoneAt < ECHO_GRACE_MS ? this._prevReplyText : '';
-        const echoScope = prevTail && prevTail !== cur ? `${cur} ${prevTail}`.trim() : cur;
-        if (text.trim() && inEchoWindow) this._echoRef = isSelfEcho(text, echoScope) ? echoScope : '';
+        const echoScope = this._echoScope();
+        if (text.trim() && echoScope !== null) this._echoRef = isSelfEcho(text, echoScope) ? echoScope : '';
         // Barge-in on NOVEL characters only (not raw interim length): words fuzzily attributable to
         // the audible reply count as echo (misheard echo words land NEAR the reply's words — see
         // fuzzyHas) and contribute nothing, so echo that slipped past the ratio latch above still
@@ -300,7 +292,12 @@ export class VoiceAgent {
         // user turns they'd supersede and cut the playing reply (measured self-interruption cascade
         // on the echo bench). Cost: a ≤2-word latched full-match quote of the reply is swallowed —
         // under acoustic coupling that's overwhelmingly echo. Surfaced as 'echo' for diagnostics.
-        if (echoRef && isSelfEcho(text, echoRef, { window: Infinity, minHits: Math.min(3, wordsOf(text).length) })) {
+        // An UNLATCHED final is judged here too: a provider may close a short turn with no partial
+        // before it (Soniox: word + <end> in one message), so "Igen." from the speakers became a turn
+        // he answered, in a loop. Without the latch the bar is higher: not one novel word.
+        const scope = this._echoScope();
+        const ref = echoRef || (scope && !novelChars(text, scope) ? scope : '');
+        if (isSelfEcho(text, ref, { window: Infinity, minHits: Math.min(3, wordsOf(text).length) })) {
           this._dropPrefetch();   // the speculation was fed by our own echo — never answer it
           this.onEvent({ type: 'echo', text }); return;
         }
@@ -803,6 +800,20 @@ export class VoiceAgent {
   // State drives everything the UI needs: listening = VAD/STT, thinking = LLM,
   // speaking = TTS. No separate 'stage'/'user' events — derive the pipeline from state.
   //
+  // What the mic may be hearing of our own voice right now; null = outside the echo window.
+  // The CURRENT reply's audible prefix PLUS, within the grace window, the PREVIOUS reply's (see
+  // _prevReplyText). A new turn clears _replyText before its audio starts, but on speakers the OLD
+  // reply's echo tail is still in flight (acoustic delay + STT latency) — with only the cleared
+  // reference those words looked novel and barged in on the new reply, cascading
+  // self-interruptions. Word-set matching makes concatenating the two safe.
+  _echoScope() {
+    const inGrace = Date.now() - this._replyDoneAt < ECHO_GRACE_MS;
+    if (this.state !== 'speaking' && !inGrace) return null;
+    const cur = this._replyEcho || this._replyText;
+    const prevTail = inGrace ? this._prevReplyText : '';
+    return prevTail && prevTail !== cur ? `${cur} ${prevTail}`.trim() : cur;
+  }
+
   // Fire-and-forget a user turn (spoken onFinal AND typed sendUserText both land here): record the
   // message, then reply — serialized via _runTurn so rapid turns can't overlap. Never rejects to the
   // caller (errors surface via onEvent), so it's safe to call without awaiting/catching.
@@ -1518,11 +1529,19 @@ const editLe = (a, b, max) => {
 // edit distance scaled by the LONGER of the pair (≥4 chars → 1 edit, ≥8 → 2) — so "wil" still
 // matches "will", while tiny words ("no" vs "now": longer side 3) must match exactly, or real
 // interruptions would get swallowed.
+// Same sound, other spelling (no edit distance bridges these): the STT writes a spoken numeral as a
+// digit ("Három fiók" → "3 fiúk") and a hum any way it likes ("Mhm." → "Ühüm."). en + hu.
+const DIGIT = new Map(['zero nulla', 'one egy', 'two kettő két', 'three három', 'four négy', 'five öt', 'six hat',
+  'seven hét', 'eight nyolc', 'nine kilenc', 'ten tíz'].flatMap((names, n) => names.split(' ').map((w) => [w, String(n)])));
+const HUM = /^(m+|h+m+|m+h+m+|[uü]h+[uü]m+)$/;
+const sameSound = (a, b) => DIGIT.get(a) === b || DIGIT.get(b) === a || (HUM.test(a) && HUM.test(b));
+// Interruption commands match exactly: "stop" over a reply saying "step" is the user.
 const fuzzyHas = (replyWords, w) => {
+  const exact = TUNING.BARGE_IN_STOP_WORDS?.includes(w);
   for (const r of replyWords) {
-    if (r === w) return true;
+    if (r === w || sameSound(r, w)) return true;
     const len = Math.max(w.length, r.length);
-    const max = len >= 8 ? 2 : len >= 4 ? 1 : 0;
+    const max = exact ? 0 : len >= 8 ? 2 : len >= 4 ? 1 : 0;
     if (max && editLe(w, r, max)) return true;
   }
   return false;
