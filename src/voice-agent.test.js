@@ -1628,6 +1628,87 @@ test('BARGE-IN: short stop words cut in immediately, backchannels do not, echoed
     await finish();
   }));
 
+test('BARGE-IN: the words that cut him off are a user turn even if the STT withdraws them', () =>
+  withSttAgent(async ({ agent, events, stt, finish }) => {
+    stt.onPartial('blurgh mumble', 100);
+    assert.equal(agent.state, 'listening');
+    stt.onPartial('', 150);
+    stt.onFinal('', 200);
+    await finish();
+    assert.ok(events.some((e) => e.type === 'stt' && e.turnComplete && e.text === 'blurgh mumble'));
+    assert.ok(agent.history.some((m) => m.role === 'user' && m.content === 'blurgh mumble'));
+    assert.equal(agent.history.at(-1).role, 'assistant', 'and it is answered');
+    const n = agent.history.length;
+    stt.onFinal('', 300);
+    await settle();
+    assert.equal(agent.history.length, n, 'only once');
+  }));
+
+test('BARGE-IN: withdrawn words with no final are answered after maxPauseMs, live ones wait for theirs', () =>
+  withSttAgent(async ({ agent, stt, finish }) => {
+    const wait = () => new Promise((r) => setTimeout(r, 30));
+    const said = () => agent.history.filter((m) => m.role === 'user' && m.content === 'blurgh mumble').length;
+    agent.maxPauseMs = 5;
+    stt.onPartial('blurgh mumble', 100);
+    await wait();
+    assert.equal(said(), 0, 'the STT still holds the turn');
+    stt.onPartial('', 150);
+    await wait();
+    await finish();
+    assert.equal(said(), 1);
+    stt.onFinal('', 200);
+    await settle();
+    assert.equal(said(), 1, 'a late empty final adds no second turn');
+  }));
+
+test('BARGE-IN: words lost with the STT socket are answered', () =>
+  withSttAgent(async ({ agent, stt, finish }) => {
+    agent.maxPauseMs = 5;
+    stt.onPartial('blurgh mumble', 100);
+    stt.onClose();
+    await new Promise((r) => setTimeout(r, 30));
+    await finish();
+    assert.equal(agent.history.filter((m) => m.role === 'user' && m.content === 'blurgh mumble').length, 1);
+  }));
+
+test('WORKING: the opener is fully voiced before a running tool turns speaking into thinking', async () => {
+  const { StreamingTTS } = await import('./voice-agent.js');
+  const voiced = [], ends = [];
+  class ClipTTS extends StreamingTTS {
+    async _synth() { return {}; }
+    _playBuf(_wav, text, _signal, prefix) { voiced.push(text); return new Promise((r) => ends.push(() => r({ reason: 'ended', heard: prefix + text }))); }
+  }
+  let toolDone, callNow;
+  const call = new Promise((r) => { callNow = r; }), result = new Promise((r) => { toolDone = r; });
+  const llm = async function* () {
+    yield { text: 'Let me look at that. One mo' };
+    await call;
+    yield { tool: 'look', id: 'c1', args: {}, running: true };
+    yield { tool: 'look', id: 'c1', args: {}, result: await result };
+    yield { newMessage: true };
+    yield { text: 'It is three.' };
+  };
+  llm.executesTools = llm.supportsToolGate = true;
+  const { agent } = makeAgent({ tts: new ClipTTS(), opts: { llm, tools: {} } });
+  const rest = async () => { for (let i = 0; i < 5; i++) await settle(); };
+  agent.sendUserText('how many?');
+  await rest(); ends.shift()(); await rest();
+  callNow(); await rest();
+  assert.equal(voiced.at(-1), 'One mo');
+  assert.equal(agent.state, 'speaking', 'the held clause is still playing');
+  ends.shift()(); await rest();
+  assert.equal(agent.state, 'thinking');
+  assert.equal(agent.seek(0), true);
+  await rest();
+  assert.equal(agent.state, 'speaking', 'a replayed opener is speech');
+  ends.shift()(); await rest(); ends.shift()(); await rest();
+  assert.equal(agent.state, 'thinking', 'and back to work after it');
+  toolDone('3'); await rest();
+  assert.equal(agent.state, 'speaking');
+  ends.shift()(); await rest();
+  assert.equal(agent.history.at(-1).role, 'assistant');
+});
+
 test('BARGE-IN: Hungarian stop word "várj" barges in, echoed "stop" and 2-char "no" do not', async () => {
   const { hasNovelStopWord } = await import('./voice-agent.js');
   assert.equal(hasNovelStopWord('várj', 'Elindítom a feladatot'), true);

@@ -643,3 +643,17 @@ test('char timing: a clip with charStarts reports the exact heard prefix, not th
   const out = await play(tts, 'Hi there.', ac.signal, (a) => { a.tick(0.5); ac.abort(); return true; });
   assert.equal(out, 'Hi');
 });
+
+test('onGap: fires once the text so far is voiced and the stream is still open, not at the end', async () => {
+  const tts = new FakeTTS('v');
+  let gaps = 0, release;
+  tts.onGap = () => { gaps++; };
+  const gate = new Promise((r) => { release = r; });
+  const src = (async function* () { yield 'Let me check that. \n'; await gate; yield 'It is done now.'; })();
+  const p = play(tts, src);
+  for (let i = 0; i < 30; i++) await settle();
+  assert.equal(gaps, 1);
+  release();
+  assert.equal(await p, 'Let me check that. It is done now.');
+  assert.equal(gaps, 1);
+});

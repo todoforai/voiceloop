@@ -1101,7 +1101,7 @@ export function makeWebSpeechSTT(opts) {
     // interim is dropped, not committed. `turn` already holds every finalized word (incl. tails folded
     // in on restart by onend, which the fresh recognizer's re-finalization would have confirmed).
     const text = turn.trim(); turn = '';
-    if (!text) return;   // blank silence → not a turn
+    if (!text) { onFinal('', 0); return; }   // closed with nothing finalized: the agent decides (a barge-in's words still count)
     // Guard the seam: if Chrome auto-restarted exactly as this turn closed, the fresh recognizer may
     // re-finalize this turn's tail as the NEXT turn's opening. Remember it briefly so commitFinal drops
     // that late duplicate instead of emitting a bogus turn (the barge-in-killer). One-debounce window —

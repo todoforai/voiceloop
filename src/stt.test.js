@@ -1005,7 +1005,7 @@ test('webspeech: a tail re-finalized AFTER the turn already closed is deduped, n
   const second = rec();
   second.emit([{ transcript: 'there', isFinal: true }]);        // re-finalized tail of the closed turn
   mock.timers.tick(EOT);
-  assert.deepEqual(events.finals, ['hello there'], 'the late seam was dropped — no duplicate "there" turn');
+  assert.deepEqual(events.finals.filter(Boolean), ['hello there'], 'the late seam was dropped — no duplicate "there" turn');
 }));
 
 // REGRESSION: Chrome's endpointer can take LONGER than EOT_MS to promote trailing words to isFinal.
