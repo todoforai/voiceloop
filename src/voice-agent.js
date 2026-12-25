@@ -836,8 +836,8 @@ export class VoiceAgent {
   // speculation and hand it to the TTS to pre-synthesize during the debounce, so when the turn
   // closes the first clip is already (or nearly) done and playback starts almost immediately.
   // Safe where tools are not: synth has zero side effects — a stale speculation wastes one tiny
-  // predict, nothing more. Serial-session cost is bounded: the chunk is the reply's first WORDS
-  // (stage-0 breaker, ~a dozen chars), so even a wasted predict delays a real turn only briefly.
+  // predict, nothing more. Serial-session cost is bounded: the chunk is the reply's first clause
+  // (firstBreak), so even a wasted predict delays a real turn only briefly.
   _pullHead(p) {
     p.pulling = p.gen.next().then((r) => {
       if (r.done) p.headDone = true;
@@ -853,16 +853,17 @@ export class VoiceAgent {
     try {
       let acc = '';
       // Real SSE streams emit 1 token per delta ("Sure", ",", " I") — accumulate deltas into p.head
-      // until the stage-0 word boundary (firstWordEnd) completes, then warm that exact clip.
+      // until the first chunk (firstBreak) completes, then warm that exact clip.
       while (!p.headDone && !p.ctl.signal.aborted && this._prefetch === p) {
         const f = await p.pulling;
-        if (f.done || p.ctl.signal.aborted || this._prefetch !== p) return;
-        const v = f.value;
-        // Non-text chunk (tool announcement/call/boundary): stop pulling ahead.
-        if (typeof v !== 'string' && typeof v?.text !== 'string') return;
-        acc += typeof v === 'string' ? v : v.text;
-        const end = firstWordEnd(acc);
-        if (end > 0) { if (!this._ttsMuted) this.tts.presynth(acc.slice(0, end).trim()); return; }
+        if (p.ctl.signal.aborted || this._prefetch !== p) return;
+        // Stream end or a non-text chunk (tool announcement/call/boundary): what we have is the first clip.
+        const text = typeof f.value === 'string' ? f.value : f.value?.text;
+        const last = f.done || typeof text !== 'string';
+        if (!last) acc = (acc + text).trimStart();
+        const end = last ? acc.length : firstBreak(acc);
+        if (end > 0 && !this._ttsMuted) this.tts.presynth(acc.slice(0, end).trim());
+        if (end > 0 || last) return;
         this._pullHead(p);
       }
     } catch { /* speculation failed/aborted — the real turn re-runs it */ }
@@ -1090,7 +1091,7 @@ export class VoiceAgent {
             // after the result) then cuts at the model's real position, not a frame-old one.
             if (self._cursorLive) self.onEvent({ type: 'assistant', text: self._replyText, full: answer, final: false, turn });
             self.onEvent({ type: 'tool', name: item.tool, id: item.id, args: item.args, running: true });
-            yield ' ';   // the text before a call is complete: voice it now, not after the tool
+            yield '\n';   // the text before a call is complete: voice it now, not after the tool
             continue;
           }
           if (known) {                                     // the announced call's outcome, or a re-emit
@@ -1602,61 +1603,25 @@ const charTimes = (text, dur) => {
   let acc = 0; return w.map((x) => { const at = acc / total * dur; acc += x; return at; });
 };
 
-// Earliest break to end the FIRST spoken chunk — minimizing first-audio latency (we don't wait for a
-// whole sentence to start talking; voice replies are often ONE sentence, so a sentence-only break would
-// stall TTS until generation finishes). Priority:
-//   1. a real sentence ender (. ! ? …) or a dash/colon clause break → break immediately;
-//   2. else, once we have >= firstChunkMinChars, the first comma/semicolon clause pause → break there;
-//   3. else, if the opener runs past firstChunkMaxChars with no punctuation, break at the last word
-//      boundary anyway so a long unpunctuated start still begins playing.
-// The VERY first audible unit: break on the first complete word so playback starts the instant the
-// LLM has emitted one word (Piper synthesizes a whole chunk at once, so a one-word chunk is the
-// smallest possible first-audio latency). Requires a trailing space — a word still being typed
-// ("Hel") doesn't break; "Hello " does, returning the index after "Hello". -1 until a word completes.
-// On free local Piper a slightly choppy opener is worth the instant start; the next chunks below get
-// whole-clause/sentence prosody, and one-ahead synthesis hides their cost.
-function firstWordEnd(s) {
-  // Extend across words until the chunk holds >= firstWordMinChars non-space chars, so a tiny opener
-  // ("I", "Hi", "A ...") glues to the next word instead of becoming a choppy 1-2 char micro-clip.
-  const re = /\S\s/g;
-  let m, end = -1, chars = 0;
-  while ((m = re.exec(s))) {
-    end = m.index + 1;
-    chars = nw(s.slice(0, end));
-    if (chars >= TUNING.TTS.firstWordMinChars) return end;   // long enough → break here
-  }
-  return -1;   // no completed word yet, or all completed words still under the floor (wait for more)
+// Where speech may be cut: only where a speaker pauses, in any script (Unicode classes, no language list).
+// ASCII marks also live inside words and phrases ("3.14", "agent.ts", "e.g. this"), so what follows decides;
+// other scripts' marks (。？।؟) need no space. The stream's end flushes the tail.
+const SENTENCE = /\n|[.!?…]+["'\p{Pe}\p{Pf}]*(?=\s+[^\s\p{Ll}])|(?![!-~])\p{Sentence_Terminal}+[\p{Pe}\p{Pf}]*(?=[^\p{Sentence_Terminal}\p{Pe}\p{Pf}])/u;
+const CLAUSE = /[,;:](?=\s)|\s[–—-](?=\s)|(?![!-~]|\p{Sentence_Terminal})\p{Terminal_Punctuation}/u;
+const endOf = (m) => m.index + m[0].length;
+
+// The first chunk may end at a clause pause, so speech starts early; a tiny filler ("Sure,") stays glued.
+function firstBreak(s) {
+  const end = sentenceBreak(s), from = TUNING.TTS.firstChunkMinChars - 1, m = CLAUSE.exec(s.slice(from));
+  return m && (end < 0 || from + endOf(m) < end) ? from + endOf(m) : end;
 }
 
-// All require a trailing space so we don't split inside "3.14" or "1,000". The end of the buffer is not
-// one: the next delta may continue the word ("3." + "14"); the stream's end flushes the tail anyway.
-function firstSentenceEnd(s) {
-  const hard = /[.!?…]+(?=\s)|\s[–—-](?=\s)|:(?=\s)/.exec(s);
-  if (hard) return hard.index + hard[0].trimEnd().length;
-  if (s.length >= TUNING.TTS.firstChunkMinChars) {
-    const soft = /[,;](?=\s)/.exec(s);
-    if (soft && soft.index + 1 >= TUNING.TTS.firstChunkMinChars) return soft.index + 1;
-  }
-  if (s.length >= TUNING.TTS.firstChunkMaxChars) {
-    const sp = s.lastIndexOf(' ', TUNING.TTS.firstChunkMaxChars);
-    if (sp > 0) return sp;
-  }
-  return -1;
-}
-
-// First sentence ender (. ! ? …, or a trailing-space colon) in `s`, or -1 — used for every
-// sentence after the first, where we prefer whole sentences (fewer cuts, better prosody) over
-// the earliest break. A colon ends a clause often enough to be a good, natural TTS break.
-// Capped: a long run with no ender (lists, dashed prose) breaks at the last word boundary by
-// sentenceMaxChars so audio keeps flowing instead of stalling on one monster chunk.
-function sentenceEnd(s) {
-  const m = /[.!?…]+(?=\s)|:(?=\s)/.exec(s);
-  if (m) return m.index + m[0].trimEnd().length;
-  if (s.length >= TUNING.TTS.sentenceMaxChars) {
-    const sp = s.lastIndexOf(' ', TUNING.TTS.sentenceMaxChars);
-    if (sp > 0) return sp;
-  }
-  return -1;
+// Later chunks are whole sentences. A run with no ender by sentenceMaxChars breaks at a word instead, so
+// audio keeps flowing.
+function sentenceBreak(s) {
+  const m = SENTENCE.exec(s);
+  if (m) return endOf(m);
+  return s.length >= TUNING.TTS.sentenceMaxChars ? s.lastIndexOf(' ', TUNING.TTS.sentenceMaxChars) : -1;
 }
 
 // ── streaming TTS base: sentence pipeline + Web Audio playback. Providers (Piper, …)
@@ -1957,20 +1922,15 @@ export class StreamingTTS {
   async *_sentences(src, signal) {
     const it = src[Symbol.asyncIterator]();
     const next = async () => { try { return await it.next(); } catch (e) { if (e.name === 'AbortError') return { done: true }; throw e; } };
-    // Three-stage break progression for minimum first-audio latency on local (whole-chunk) TTS:
-    //   stage 0 → first complete WORD (start talking the instant one word exists);
-    //   stage 1 → rest of the first clause/sentence (earliest natural break);
-    //   stage 2+ → whole sentences (best prosody; one-ahead synth hides their cost).
-    const breakers = [firstWordEnd, firstSentenceEnd, sentenceEnd];
-    let acc = '', stage = 0;
+    let acc = '', first = true;
     for (let r = await next(); !r.done; r = await next()) {
       if (signal?.aborted) return;
       acc += r.value;
       let end;
-      while ((end = breakers[Math.min(stage, breakers.length - 1)](acc)) >= 0) {
+      while ((end = (first ? firstBreak : sentenceBreak)(acc)) > 0) {
         const s = acc.slice(0, end).trim();
         acc = acc.slice(end).trimStart();
-        if (s) { yield s; stage++; }
+        if (s) { yield s; first = false; }
       }
     }
     const tail = acc.trim();

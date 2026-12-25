@@ -105,13 +105,8 @@ export class ElevenLabsTTS extends StreamingTTS {
   async _synth(text, signal) {
     text = text?.trim();
     if (signal?.aborted || !text) return null;
-    // Flash invents words before a clip that opens on a one-letter word (Hungarian "A navigáció…" →
-    // "Állj! A navigáció…": 11/64 clips). A leading dash is silent and stops it (0/64).
-    const dashed = /^\p{L}\s/u.test(text);
-    if (dashed) text = `– ${text}`;
     if (this._wsReady) {
       const blob = await this._synthWs(text, signal).catch((e) => { this.onEvent?.({ type: 'diag', diag: 'tts_ws_fallback', error: String(e?.message ?? e) }); return undefined; });
-      if (dashed) blob?.charStarts?.shift();   // the dash is not in the reply the cursor walks
       if (blob !== undefined) return blob;   // null = aborted, Blob = done; undefined = fall back
       if (signal?.aborted || this._closed) return null;
     }

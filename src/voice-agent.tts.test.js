@@ -154,7 +154,7 @@ test('a seek during the stream gap (awaiting the next LLM delta) is still honore
   const tts = new FakeTTS('v');
   let releaseStream;
   const stream = (async function* () {
-    yield 'Aaa bbb. Ccc ddd. ';
+    yield 'Aaa bbb. Ccc ddd.\n';
     await new Promise((r) => { releaseStream = r; });
     yield 'Eee fff.';
   })();
@@ -197,29 +197,22 @@ class RecordTTS extends StreamingTTS {
 }
 async function* deltas(arr) { for (const d of arr) { yield d; await new Promise((r) => setTimeout(r, 0)); } }
 
-test('first chunk starts on the first WORD(s) for the lowest first-audio latency, then streams on', async () => {
+// Fed one character at a time, so a cut taken before the next character is known would show.
+for (const [name, chunks] of Object.entries({
+  'first chunk ends at a clause, later ones are sentences': ['I can do that for you,', 'but give me a moment, please.', 'Then we go.'],
+  'a tiny opener stays glued': ['Sure, I am on it.', 'Wait.'],
+  'no cut inside a phrase, however long': ['The build that you started this morning on the other machine failed because a key is missing.'],
+  'no cut inside numbers and file names': ['Megnéztem a fájlt:', 'agent.ts, a verzió 3.14 lett.', 'Kész.'],
+  'a dot before a lowercase word is not a sentence end': ['December 23. napján,', 'pl. reggel jó.'],
+  'quotes stay with their sentence': ['He said "stop."', 'Then he left.'],
+  Chinese: ['我检查了文件。', '构建失败了，因为缺少一个密钥。', '要我修复它吗？'],
+  Japanese: ['「確認しました。」', '修正しましょうか？'],
+  Arabic: ['لقد فحصت الملف.', 'هل أصلحه؟', 'يمكنني البدء الآن.'],
+  Hindi: ['मैंने फ़ाइल देखी।', 'क्या मैं इसे ठीक करूँ?'],
+})) test(`chunks: ${name}`, async () => {
   const tts = new RecordTTS('v');
-  // Staged breaking (firstWordEnd → firstSentenceEnd → sentenceEnd): the FIRST clip is a short opener
-  // (first word(s) past firstWordMinChars=4) so audio starts almost immediately, not at the full
-  // sentence. No text is lost across the staged breaks.
-  await play(tts, deltas(['I can do that ', 'for you, ', 'but give me ', 'a moment.']));
-  assert.ok(nwCount(tts.synths[0]) <= 8, `first synth is a short opener, got "${tts.synths[0]}"`);
-  assert.equal(tts.synths.join(' ').replace(/\s+/g, ' ').trim(), 'I can do that for you, but give me a moment.', 'no text lost across staged breaks');
-});
-
-test('a tiny opener glues to the next word (firstWordMinChars) instead of a choppy micro-clip', async () => {
-  const tts = new RecordTTS('v');
-  // "I" alone (1 char < firstWordMinChars=4) must not be its own clip — it glues forward until the
-  // opener reaches the floor, so the first synth is never a 1-2 char micro-clip.
-  await play(tts, deltas(['I ', 'am ', 'on it.']));
-  assert.ok(nwCount(tts.synths[0]) >= 4, `first synth meets the firstWordMinChars floor, got "${tts.synths[0]}"`);
-  assert.equal(tts.synths.join(' ').replace(/\s+/g, ' ').trim(), 'I am on it.', 'no text lost');
-});
-
-test('a sentence ender at the end of a delta is not a cut until a space follows it', async () => {
-  const tts = new RecordTTS('v');
-  await play(tts, deltas(['Megnéztem ', 'a fájlt: ', 'agent', '.', 'ts, a verzió 3', '.', '14 lett. ', 'Kész.']));
-  assert.deepEqual(tts.synths, ['Megnéztem', 'a fájlt:', 'agent.ts, a verzió 3.14 lett.', 'Kész.']);
+  await play(tts, deltas([...chunks.join(/^(Chinese|Japanese)$/.test(name) ? '' : ' ')]));
+  assert.deepEqual(tts.synths, chunks);
 });
 
 test('later sentences break at the word-boundary cap when a long run has no sentence ender', async () => {
@@ -233,18 +226,6 @@ test('later sentences break at the word-boundary cap when a long run has no sent
   assert.ok(later.length >= 2, `the long run split into multiple chunks, got ${later.length}`);
   assert.ok(later.every((s) => s.length <= 200), `every chunk within sentenceMaxChars, got ${later.map((s) => s.length)}`);
   assert.equal(tts.synths.join(' ').replace(/\s+/g, ' ').trim(), 'Sure. ' + run + '.', 'no text lost across capped breaks');
-});
-
-test('first chunk falls back to a word break when an unpunctuated opener runs long', async () => {
-  const tts = new RecordTTS('v');
-  // No punctuation until the end, streamed word-by-word so acc passes firstChunkMaxChars (70) BEFORE the
-  // period arrives → break at a word boundary instead of awaiting the sentence.
-  const longOpener = 'okay so the thing about this particular situation is that it really does take a while before anything happens';
-  const words = longOpener.split(' ').map((w, i, a) => i < a.length - 1 ? w + ' ' : w + '.');
-  await play(tts, deltas(words));
-  assert.ok(tts.synths[0].length <= 70, `first chunk capped near firstChunkMaxChars, got ${tts.synths[0].length}`);
-  assert.ok(longOpener.startsWith(tts.synths[0]), 'first chunk is a real prefix of the opener (word boundary)');
-  assert.equal(tts.synths.join(' '), longOpener + '.', 'no text lost across the break');
 });
 
 // ── markdown is stripped before synthesis (the EAR gets plain prose, not "star star") ──────────
@@ -337,11 +318,11 @@ const driveToEnd = async (tts, p) => {
 
 test('presynth hit: matching first chunk is not synthesized twice', async () => {
   const tts = new CountingTTS();
-  tts.presynth('Hello');   // = the stage-0 chunk firstWordEnd yields from this reply
+  tts.presynth('Hello there,');   // = the first chunk of this reply
   await settle();
   const p = tts.speak(async function* () { yield 'Hello there, how are you today.'; }());
   await driveToEnd(tts, p);
-  assert.equal(tts.synths.filter((s) => s === 'Hello').length, 1, 'first chunk rendered exactly once (by presynth)');
+  assert.equal(tts.synths.filter((s) => s === 'Hello there,').length, 1, 'first chunk rendered exactly once (by presynth)');
   assert.equal(tts._preClip, null, 'slot consumed');
 });
 
@@ -391,7 +372,7 @@ test('barge-in: speak() resolves with the HEARD prefix, not the scope upper boun
   let scopes = [];
   tts.setOnProgress((_s, scope) => scopes.push(scope));
   const out = await play(tts, 'Hello world. Second sentence here.', ac.signal, (a) => {
-    a.tick(0.5); ac.abort(); return true;   // cut mid-first-clip (stage-0 clip = "Hello")
+    a.tick(0.5); ac.abort(); return true;   // cut mid-first-clip ("Hello world.")
   });
   assert.ok(scopes.some((s) => s.includes('Hello')), 'scope reached the full clip before the cut');
   assert.ok(!out.includes('Second'), 'heard prefix excludes never-played text');
@@ -426,7 +407,7 @@ const deafStream = (first) => {
 test('LIVENESS: barge-in on an llm stream that ignores its signal still resolves speak()', async () => {
   const tts = new ConcurrencyTTS('v');
   const ctl = new AbortController();
-  const { gen } = deafStream('First sentence. ');
+  const { gen } = deafStream('First sentence.\n');
 
   let out = null;
   const p = tts.speak(gen, ctl.signal).then((r) => { out = r; });
@@ -441,7 +422,7 @@ test('LIVENESS: barge-in on an llm stream that ignores its signal still resolves
 test('LIVENESS: the turn AFTER an abandoned stream plays normally, with synths still serialized', async () => {
   const tts = new ConcurrencyTTS('v');
   const ctl = new AbortController();
-  const { gen, wake } = deafStream('First sentence. ');
+  const { gen, wake } = deafStream('First sentence.\n');
 
   const p = tts.speak(gen, ctl.signal);
   for (let i = 0; i < 50 && !liveClip(tts); i++) await settle();
@@ -459,7 +440,7 @@ test('LIVENESS: the turn AFTER an abandoned stream plays normally, with synths s
 test('LIVENESS: an abandoned producer waking late does not clear a newer reply presynth clip', async () => {
   const tts = new ConcurrencyTTS('v');
   const ctl = new AbortController();
-  const { gen, wake } = deafStream('First sentence. ');
+  const { gen, wake } = deafStream('First sentence.\n');
 
   const p = tts.speak(gen, ctl.signal);
   for (let i = 0; i < 50 && !liveClip(tts); i++) await settle();
@@ -528,7 +509,7 @@ test('an abort during synth is a barge-in, not a "synth failed" error', async ()
   // abort lands; the synth then rejects with the DOM's AbortError, as fetch does.
   class SlowFetchTTS extends StreamingTTS {
     async _synth(text, signal) {
-      if (text !== 'Hello') return text ? blob(text) : null;   // stage-0 breaks on the first word
+      if (text !== 'Hello world.') return text ? blob(text) : null;
       await new Promise((r) => signal.addEventListener('abort', r, { once: true }));
       const e = new Error('signal is aborted without reason'); e.name = 'AbortError'; throw e;
     }
@@ -539,7 +520,7 @@ test('an abort during synth is a barge-in, not a "synth failed" error', async ()
   tts.onEvent = (e) => events.push(e);
   const p = tts.speak('Hello world. Second sentence here.', ac.signal);
   for (let i = 0; i < 5; i++) await settle();               // consumer now awaits clip 0's blobP
-  assert.equal(tts._tape.length, 3, 'producer ran ahead; consumer is parked on the hanging clip');
+  assert.equal(tts._tape.length, 2, 'producer ran ahead; consumer is parked on the hanging clip');
   ac.abort();                                                // user cut in
   const out = await p;
   assert.equal(out, '', 'nothing was heard');

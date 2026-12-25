@@ -133,15 +133,3 @@ test('ws: alignment frames become per-char start times on the clip (whitespace s
   assert.deepEqual(b.charStarts, [0, 0.1, 0.25, 0.33]);
   tts.close?.();
 });
-
-test('a clip opening on a one-letter word is sent with a silent dash; the cursor skips it', async () => {
-  installWS({ onSend: (ws, m) => { if (m.text && m.context_id.startsWith('c')) {
-    ws.reply({ audio: B64, contextId: m.context_id, alignment: { chars: [...m.text], charStartTimesMs: [...m.text].map((_, i) => i * 100) } });
-    ws.reply({ isFinal: true, contextId: m.context_id });
-  } } });
-  const tts = make(); const sent = () => sockets[0].sent.filter((m) => m.text).map((m) => m.text);
-  assert.deepEqual((await tts._synth('A cím.')).charStarts, [0.2, 0.4, 0.5, 0.6, 0.7]);
-  assert.deepEqual((await tts._synth('Az út.')).charStarts, [0, 0.1, 0.3, 0.4, 0.5]);
-  assert.deepEqual(sent(), ['– A cím. ', 'Az út. ']);
-  tts.close();
-});

@@ -167,27 +167,13 @@ export const TUNING = {
   LEVEL_FULL_SCALE_RMS: 0.28,     // RMS that reads as "full" — normal close speech peaks near 0.1-0.2, so this leaves headroom without pinning at 1
 
   // ── TTS (first-audio latency) ─────────────────────────────────────────────────────────────────
-  // How soon the FIRST spoken chunk is cut from the streaming LLM text. Lower = the agent starts talking
-  // sooner (less waiting on generation), at a small prosody cost (it may break on a comma/clause rather
-  // than a full sentence). Only the FIRST chunk is aggressive; every later sentence still breaks on a
-  // whole-sentence ender for natural delivery.
-  //   • First chunk feels slow / waits for the whole answer → lower firstChunkMaxChars.
-  //   • First chunk too choppy ("Sure," then a pause)        → raise firstChunkMinChars.
+  // The FIRST spoken chunk may end at a clause pause (comma, colon, dash) so the agent starts talking early;
+  // every later one is a whole sentence.
   TTS: {
-    // Minimum non-space chars in the VERY first spoken chunk (the first-WORD opener). A tiny first
-    // word ("I", "Hi", "A") makes a choppy micro-clip with a pause after it, so we keep gluing the
-    // next word(s) until the opener reaches this many chars. Lower = even snappier first sound but
-    // riskier choppiness; 3-4 keeps one/two-letter openers glued without delaying real words.
-    firstWordMinChars: 4,
-    // Don't cut the first chunk on a comma/clause break until at least this many chars exist, so a tiny
-    // leading filler ("Sure,", "Okay,") doesn't become its own choppy clip with a pause after it. A full
-    // sentence ender (. ! ?) ALWAYS breaks immediately regardless. Lower = faster first sound, at the risk
-    // of a short choppy opener (cheap on local Piper). 8 keeps one-word fillers glued; ~6 starts sooner.
+    // No clause break before this many chars, so a tiny filler ("Sure,", "Okay,") doesn't become its own
+    // choppy clip. A full sentence ender always breaks. Raise if the first chunk sounds choppy.
     firstChunkMinChars: 8,
-    // Hard cap: if the opening clause has NO punctuation by this many chars, break it at the last word
-    // boundary anyway so a long unpunctuated start still begins playing instead of awaiting the sentence.
-    firstChunkMaxChars: 70,
-    // Hard cap for every LATER sentence: a long run with no sentence ender (lists, dashed prose)
+    // Hard cap: a long run with no sentence ender (lists, dashed prose)
     // breaks at the last word boundary by this many chars, so audio keeps flowing instead of
     // waiting silently for one monster chunk. Generous — normal sentences end well before it.
     sentenceMaxChars: 200,

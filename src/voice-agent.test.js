@@ -964,7 +964,7 @@ test('LIVENESS: a normal tool still reports its real result', async () => {
 test('RUNNING: a sentence said before a call reaches the TTS complete while the tool still runs', async () => {
   let finish;
   const llm = async function* () {
-    yield { text: 'Checking it.' };
+    yield { text: 'Checking it. ' };
     yield { tool: 'run_shell', id: 'c1', args: {}, running: true };
     await new Promise((r) => { finish = r; });
     yield { tool: 'run_shell', id: 'c1', args: {}, result: 'ok' };
@@ -976,10 +976,10 @@ test('RUNNING: a sentence said before a call reaches the TTS complete while the 
   const { agent } = makeAgent({ llm, tts, opts: { tools: { run_shell: { description: '', params: {}, run: () => 'never' } } } });
   agent.sendUserText('go');
   for (let i = 0; i < 40; i++) await settle();
-  assert.match(got.join(''), /^Checking it\.\s$/, 'the space ends the sentence, so the chunker can cut it');
+  assert.match(got.join(''), /^Checking it\. \n$/, 'the break ends the sentence, so the chunker can cut it');
   finish();
   for (let i = 0; i < 40; i++) await settle();
-  assert.match(JSON.stringify(agent.history), /"Checking it\."/, 'the space is not part of the reply');
+  assert.match(JSON.stringify(agent.history), /"Checking it\. ?"/, 'the break is not part of the reply');
 });
 
 test('RUNNING: announcement is reported, replaced by the outcome, and never executed by the agent', async () => {
@@ -1524,7 +1524,7 @@ test('RUNNING: with a live cursor, the announcement is preceded by the exact ans
 
 // ── Multi-delta speculative presynth, stop-word barge-in, vad:false, time-based VAD ────────────
 
-test('PRESYNTH: multi-token SSE deltas accumulate into firstWordEnd, fire presynth, and preserve exact stream order', async () => {
+test('PRESYNTH: multi-token SSE deltas accumulate into the first chunk, fire presynth, and preserve exact stream order', async () => {
   const { STT_PROVIDERS } = await import('./stt.js');
   const orig = STT_PROVIDERS.elevenlabs;
   const origMs = TUNING.PREFETCH_MS;
@@ -1551,7 +1551,7 @@ test('PRESYNTH: multi-token SSE deltas accumulate into firstWordEnd, fire presyn
     cbs.onPartial('hi there', 100);
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(llmCalls, 1, 'speculative LLM call fired');
-    assert.deepEqual(presynths, ['Hello'], 'multi-token deltas accumulated to first word and triggered presynth');
+    assert.deepEqual(presynths, ['Hello world!'], 'multi-token deltas accumulated to the first chunk and triggered presynth');
 
     cbs.onFinal('hi there', 200);
     for (let i = 0; i < 30; i++) await settle();
