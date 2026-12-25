@@ -1090,6 +1090,7 @@ export class VoiceAgent {
             // after the result) then cuts at the model's real position, not a frame-old one.
             if (self._cursorLive) self.onEvent({ type: 'assistant', text: self._replyText, full: answer, final: false, turn });
             self.onEvent({ type: 'tool', name: item.tool, id: item.id, args: item.args, running: true });
+            yield ' ';   // the text before a call is complete: voice it now, not after the tool
             continue;
           }
           if (known) {                                     // the announced call's outcome, or a re-emit
@@ -1627,9 +1628,10 @@ function firstWordEnd(s) {
   return -1;   // no completed word yet, or all completed words still under the floor (wait for more)
 }
 
-// All require a trailing space/end so we don't split inside "3.14", "pl.", or "1,000".
+// All require a trailing space so we don't split inside "3.14" or "1,000". The end of the buffer is not
+// one: the next delta may continue the word ("3." + "14"); the stream's end flushes the tail anyway.
 function firstSentenceEnd(s) {
-  const hard = /[.!?…]+(?=\s|$)|\s[–—-](?=\s)|:(?=\s)/.exec(s);
+  const hard = /[.!?…]+(?=\s)|\s[–—-](?=\s)|:(?=\s)/.exec(s);
   if (hard) return hard.index + hard[0].trimEnd().length;
   if (s.length >= TUNING.TTS.firstChunkMinChars) {
     const soft = /[,;](?=\s)/.exec(s);
@@ -1648,7 +1650,7 @@ function firstSentenceEnd(s) {
 // Capped: a long run with no ender (lists, dashed prose) breaks at the last word boundary by
 // sentenceMaxChars so audio keeps flowing instead of stalling on one monster chunk.
 function sentenceEnd(s) {
-  const m = /[.!?…]+(?=\s|$)|:(?=\s)/.exec(s);
+  const m = /[.!?…]+(?=\s)|:(?=\s)/.exec(s);
   if (m) return m.index + m[0].trimEnd().length;
   if (s.length >= TUNING.TTS.sentenceMaxChars) {
     const sp = s.lastIndexOf(' ', TUNING.TTS.sentenceMaxChars);

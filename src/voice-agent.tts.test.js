@@ -216,6 +216,12 @@ test('a tiny opener glues to the next word (firstWordMinChars) instead of a chop
   assert.equal(tts.synths.join(' ').replace(/\s+/g, ' ').trim(), 'I am on it.', 'no text lost');
 });
 
+test('a sentence ender at the end of a delta is not a cut until a space follows it', async () => {
+  const tts = new RecordTTS('v');
+  await play(tts, deltas(['Megnéztem ', 'a fájlt: ', 'agent', '.', 'ts, a verzió 3', '.', '14 lett. ', 'Kész.']));
+  assert.deepEqual(tts.synths, ['Megnéztem', 'a fájlt:', 'agent.ts, a verzió 3.14 lett.', 'Kész.']);
+});
+
 test('later sentences break at the word-boundary cap when a long run has no sentence ender', async () => {
   const tts = new RecordTTS('v');
   // First sentence ends normally; the SECOND runs 300+ chars with no . ! ? … : — sentenceEnd's
@@ -420,7 +426,7 @@ const deafStream = (first) => {
 test('LIVENESS: barge-in on an llm stream that ignores its signal still resolves speak()', async () => {
   const tts = new ConcurrencyTTS('v');
   const ctl = new AbortController();
-  const { gen } = deafStream('First sentence.');
+  const { gen } = deafStream('First sentence. ');
 
   let out = null;
   const p = tts.speak(gen, ctl.signal).then((r) => { out = r; });
@@ -435,7 +441,7 @@ test('LIVENESS: barge-in on an llm stream that ignores its signal still resolves
 test('LIVENESS: the turn AFTER an abandoned stream plays normally, with synths still serialized', async () => {
   const tts = new ConcurrencyTTS('v');
   const ctl = new AbortController();
-  const { gen, wake } = deafStream('First sentence.');
+  const { gen, wake } = deafStream('First sentence. ');
 
   const p = tts.speak(gen, ctl.signal);
   for (let i = 0; i < 50 && !liveClip(tts); i++) await settle();
@@ -453,7 +459,7 @@ test('LIVENESS: the turn AFTER an abandoned stream plays normally, with synths s
 test('LIVENESS: an abandoned producer waking late does not clear a newer reply presynth clip', async () => {
   const tts = new ConcurrencyTTS('v');
   const ctl = new AbortController();
-  const { gen, wake } = deafStream('First sentence.');
+  const { gen, wake } = deafStream('First sentence. ');
 
   const p = tts.speak(gen, ctl.signal);
   for (let i = 0; i < 50 && !liveClip(tts); i++) await settle();

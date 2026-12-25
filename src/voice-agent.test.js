@@ -961,6 +961,27 @@ test('LIVENESS: a normal tool still reports its real result', async () => {
 // never be left stuck. Speculative prefetch stays OFF for such an adapter unless it also honors the
 // commit gate (llm.acceptsToolGate), which holds tools at the door until the turn commits.
 
+test('RUNNING: a sentence said before a call reaches the TTS complete while the tool still runs', async () => {
+  let finish;
+  const llm = async function* () {
+    yield { text: 'Checking it.' };
+    yield { tool: 'run_shell', id: 'c1', args: {}, running: true };
+    await new Promise((r) => { finish = r; });
+    yield { tool: 'run_shell', id: 'c1', args: {}, result: 'ok' };
+  };
+  llm.executesTools = true;
+  const got = [];
+  const tts = makeFakeTTS();
+  tts.speak = async (stream) => { for await (const t of stream) got.push(t); return got.join(''); };
+  const { agent } = makeAgent({ llm, tts, opts: { tools: { run_shell: { description: '', params: {}, run: () => 'never' } } } });
+  agent.sendUserText('go');
+  for (let i = 0; i < 40; i++) await settle();
+  assert.match(got.join(''), /^Checking it\.\s$/, 'the space ends the sentence, so the chunker can cut it');
+  finish();
+  for (let i = 0; i < 40; i++) await settle();
+  assert.match(JSON.stringify(agent.history), /"Checking it\."/, 'the space is not part of the reply');
+});
+
 test('RUNNING: announcement is reported, replaced by the outcome, and never executed by the agent', async () => {
   const runs = [];
   const llm = async function* () {
