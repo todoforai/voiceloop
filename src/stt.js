@@ -794,6 +794,7 @@ export function makeSonioxSTT(opts) {
       clearTimeout(holdTimer); holdTimer = setTimeout(flushHeld, SONIOX_HOLD_MS);
       return;
     }
+    if (!t && lastInterim) onPartial('', at);   // shown, then all of it retracted: an empty final alone would leave it on screen
     resetTurn(); audioSinceFinal = false;
     onFinal(t, at);
   };

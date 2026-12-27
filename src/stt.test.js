@@ -603,6 +603,19 @@ test('soniox voice lock: unjudged words show immediately; a later "other voice" 
   stt.close();
 }));
 
+test('soniox voice lock: a turn retracted in the very response that closes it is cleared from the screen', () => withStubs(async () => {
+  let known = false;
+  const judge = () => ({ speaker: '2', keep: !known, unsure: !known });
+  const { stt, events, ws } = await makeSX({ speakerGate: { resetStream() {}, pushSent() {}, endStream() {}, verdict: judge, rejudge: judge } });
+  toks(ws(), tok(' theirs', true));
+  assert.equal(events.partials.at(-1), 'theirs');
+  known = true;
+  toks(ws(), tok('<end>', true));
+  assert.equal(events.partials.at(-1), '');
+  assert.deepEqual(events.finals, ['']);
+  stt.close();
+}));
+
 test('soniox: finals append once, non-finals replace the tail, <end> closes the turn', () => withStubs(async () => {
   const { stt, events, ws } = await makeSX();
   toks(ws(), tok('How', false), tok("'re", false));
