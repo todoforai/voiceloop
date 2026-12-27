@@ -444,7 +444,7 @@ export function toolResultText(result: unknown): string;
 export type SpeakerGateMode = 'normal' | 'strict';
 export interface SpeakerGateOptions {
   mode?: SpeakerGateMode;
-  threshold?: number; windowThreshold?: number; labelReject?: number; labelMargin?: number | null; veto?: number | null; windowSec?: number; hopSec?: number; minRms?: number;
+  threshold?: number; windowThreshold?: number; labelReject?: number; labelMargin?: number | null; rivalMargin?: number; veto?: number | null; windowSec?: number; hopSec?: number; minRms?: number;
   labelMinSec?: number; labelMaxSec?: number; labelRescoreSec?: number; poolPadMs?: number; poolGapMs?: number; bufferSec?: number; maxLogSec?: number;
 }
 export interface SpeakerGateTokenLog {
@@ -461,13 +461,13 @@ export interface SpeakerGateStreamLog {
   pcm: Int16Array; sampleRate: number;
   tokens: SpeakerGateTokenLog[];
   revisions: SpeakerGateRevisionLog[];
-  windows: Array<{ end_ms: number; rms: number; score: number | null }>;
-  labelScores: Array<{ at_ms: number; speaker: string; sec: number; score: number }>;
+  windows: Array<{ end_ms: number; rms: number; score: number | null; rival?: number }>;
+  labelScores: Array<{ at_ms: number; speaker: string; sec: number; score: number; rival?: number }>;
   turns: Array<{ marker: string; at_ms: number; emittedText: string; held: boolean }>;
   meta: {
     startedAt: number; endedAt: number; endReason: string; durationSec: number; truncated: boolean; dropped: number;
     modelReady: boolean; modelReadyMs: number | null; modelError: string | null;
-    options: SpeakerGateOptions; finalLabels: Record<string, { sec: number; score?: number }>;
+    options: SpeakerGateOptions; finalLabels: Record<string, { sec: number; score?: number; rival?: number }>;
   };
 }
 export const SPEAKER_GATE_DEFAULTS: Required<Omit<SpeakerGateOptions, 'mode'>>;
@@ -480,9 +480,10 @@ export function loadSpeakerModel(onProgress?: (loaded: number, total: number) =>
 /** Voiceprint from ~15 s of the owner reading (16 kHz mono Float32). Throws on too little speech. */
 export function enrollSpeaker(pcm: Float32Array, options?: { onProgress?: (loaded: number, total: number) => void; model?: SpeakerModel }): Promise<Voiceprint>;
 export class SpeakerGate {
-  /** `voiceprints`: several allowed voices (best match wins); `voiceprint`: one. `enabled` (default
+  /** `voiceprints`: several allowed voices (best match wins); `voiceprint`: one.
+   *  `blockedVoiceprints`: similar voices to keep out; a sound nearer to one of these is dropped. `enabled` (default
    *  true) can be flipped live: off → every word passes. */
-  constructor(options: ({ voiceprint: ArrayLike<number>; voiceprints?: undefined } | { voiceprints: ArrayLike<number>[]; voiceprint?: undefined }) & { enabled?: boolean; onProgress?: (loaded: number, total: number) => void; model?: SpeakerModel; onStreamLog?: (log: SpeakerGateStreamLog) => void } & SpeakerGateOptions);
+  constructor(options: ({ voiceprint: ArrayLike<number>; voiceprints?: undefined } | { voiceprints: ArrayLike<number>[]; voiceprint?: undefined }) & { blockedVoiceprints?: ArrayLike<number>[]; enabled?: boolean; onProgress?: (loaded: number, total: number) => void; model?: SpeakerModel; onStreamLog?: (log: SpeakerGateStreamLog) => void } & SpeakerGateOptions);
   enabled: boolean;
   resetStream(): void;
   endStream(reason?: string): void;
@@ -493,5 +494,5 @@ export class SpeakerGate {
   verdict(token: SpeakerGateToken, prev?: { speaker?: string; keep: boolean; unsure?: boolean }): SpeakerGateVerdict;
   /** Re-judge a token admitted `unsure`; may now drop it (another voice) or settle it. */
   rejudge(token: SpeakerGateToken, prev?: { speaker?: string; keep: boolean; unsure?: boolean }): SpeakerGateVerdict;
-  readonly state: { ready: boolean; window?: number; dropped: number; labels: Record<string, { sec: number; score?: number }> };
+  readonly state: { ready: boolean; window?: number; dropped: number; labels: Record<string, { sec: number; score?: number; rival?: number }> };
 }

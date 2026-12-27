@@ -19,6 +19,11 @@
 // only ever subtract from plain STT, never delay or swallow it (fail-closed ate every session's first
 // ~1.5 s). The STT re-judges its unsure finals as scores arrive and retracts those that turn out to be
 // someone else; whatever is still unsure when the turn closes goes out as said.
+// Blocked prints (a twin, a similar-sounding colleague): an absolute threshold can't split two close
+// voices, so the sound goes to whichever print it is nearer to. A label nearer to a blocked print is
+// dropped and never competes with the owner's labels; a window alone must lead by `rivalMargin` and
+// drops a word only once every window over it is in (the first ones still hold the previous speaker);
+// until then, or on a closer call, the word stays unsure and the label can settle it.
 // Timeline: the STT pushes exactly the samples it sends on the current socket (pushSent) and resets
 // on a new socket, so token start_ms/end_ms index straight into this buffer.
 
@@ -38,6 +43,7 @@ export const SPEAKER_GATE_DEFAULTS = {
   windowThreshold: 0.30, // window-only verdict before the label is sure (or in the gray zone)
   labelReject: 0.35,     // label below → clearly not the owner
   labelMargin: 0.12,     // drop a label if another scored label leads by ≥ this (0 = top label only; null = off)
+  rivalMargin: 0.05,     // window-only lead (allowed vs blocked print) that settles a word
   veto: null,            // optional window floor (null = off; e.g. 0.30 drops any word below it even on an owner label)
   windowSec: 1.5, hopSec: 0.5,
   minRms: 0.01,          // quieter window = silence → no score
@@ -74,6 +80,9 @@ const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] 
 /** Best cosine over the allowed prints → { score, who } (who = index of the winning print). */
 const bestOf = (vps, e) => { let score = -Infinity, who = 0; vps.forEach((v, i) => { const d = dot(v, e); if (d > score) { score = d; who = i; } }); return { score, who }; };
 
+/** Best cosine over the blocked prints; -Infinity when there are none. */
+const rivalOf = (vps, e) => (vps.length ? bestOf(vps, e).score : -Infinity);
+
 /** Voiceprint from an enrollment recording (16 kHz mono Float32, ~15 s of the owner reading):
  *  silence stripped, 2.5 s windows (1.5 s hop) embedded and averaged. Returns a plain number[]. */
 export async function enrollSpeaker(pcm, { onProgress, model } = {}) {
@@ -93,10 +102,11 @@ export async function enrollSpeaker(pcm, { onProgress, model } = {}) {
 export class SpeakerGate {
   /** `model` ({ embed(pcm) → unit vector }) overrides the CDN-loaded one — Node replays, tests.
    *  `onStreamLog(dump)` (optional, dev/diagnostics) receives the full stream PCM + per-token verdicts on stream end. */
-  constructor({ voiceprint, voiceprints, onProgress, model, onStreamLog, mode, enabled = true, ...opts }) {
+  constructor({ voiceprint, voiceprints, blockedVoiceprints = [], onProgress, model, onStreamLog, mode, enabled = true, ...opts }) {
     // Several allowed voices (people, or one person's prints from different sessions): a sound scores
     // as its best-matching print, and remembers which one (`who`) for the per-person label margin.
     this.vps = (voiceprints?.length ? voiceprints : [voiceprint]).map((v) => Float32Array.from(v));
+    this.blocked = blockedVoiceprints.map((v) => Float32Array.from(v));
     /** Live switch: off → every word passes (settled, not unsure); scoring keeps running so turning it
      *  back on mid-session judges at once. */
     this.enabled = enabled;
@@ -121,7 +131,7 @@ export class SpeakerGate {
     this._gen = (this._gen || 0) + 1;
     const n = this.o.bufferSec * SR;
     this.buf = new Float32Array(n); this.total = 0;   // ring buffer; `total` = samples pushed this stream
-    this.windows = [];        // { end (sample), score | null }
+    this.windows = [];        // { end (sample), score | null, rival }
     this.nextEnd = this.o.windowSec * SR;
     this.labels = new Map();  // label → { segs: [[s, e]], sec, scoredSec, score }
     this._poolSpk = undefined; // label of the last pooled token (a span only grows while the same voice talks)
@@ -195,10 +205,11 @@ export class SpeakerGate {
           const pcm = this._slice(end - win, end);
           let rms = 0; for (let i = 0; i < pcm.length; i++) rms += pcm[i] * pcm[i];
           const rmsVal = Math.sqrt(rms / pcm.length);
-          const score = rmsVal < this.o.minRms ? null : bestOf(this.vps, await this.model.embed(pcm)).score;
+          const emb = rmsVal < this.o.minRms ? null : await this.model.embed(pcm);
+          const score = emb && bestOf(this.vps, emb).score, rival = emb && rivalOf(this.blocked, emb);
           if (gen !== this._gen) return;
-          this.windows.push({ end, score });
-          if (this._log && !this._log.truncated) this._log.windows.push({ end_ms: Math.round(end * 1000 / SR), rms: +rmsVal.toFixed(5), score: score == null ? null : +score.toFixed(4) });
+          this.windows.push({ end, score, rival });
+          if (this._log && !this._log.truncated) this._log.windows.push({ end_ms: Math.round(end * 1000 / SR), rms: +rmsVal.toFixed(5), score: score == null ? null : +score.toFixed(4), ...(emb && this.blocked.length && { rival: +rival.toFixed(4) }) });
           while (this.windows.length && this.windows[0].end < this.total - this.buf.length) this.windows.shift();
           continue;
         }
@@ -210,10 +221,10 @@ export class SpeakerGate {
         for (let i = lab.segs.length - 1; i >= 0 && len < this.o.labelMaxSec * SR; i--) { const p = this._slice(...lab.segs[i]); parts.unshift(p); len += p.length; }
         const pcm = new Float32Array(len); let o = 0; for (const p of parts) { pcm.set(p, o); o += p.length; }
         if (len >= 0.5 * SR) {
-          const { score, who } = bestOf(this.vps, await this.model.embed(pcm));
+          const emb = await this.model.embed(pcm), { score, who } = bestOf(this.vps, emb), rival = rivalOf(this.blocked, emb);
           if (gen === this._gen) {
-            lab.score = score; lab.who = who;
-            if (this._log && !this._log.truncated) this._log.labelScores.push({ at_ms: Math.round(this.total * 1000 / SR), speaker: labKey, sec: +lab.sec.toFixed(2), score: +score.toFixed(4) });
+            lab.score = score; lab.who = who; lab.rival = rival;
+            if (this._log && !this._log.truncated) this._log.labelScores.push({ at_ms: Math.round(this.total * 1000 / SR), speaker: labKey, sec: +lab.sec.toFixed(2), score: +score.toFixed(4), ...(this.blocked.length && { rival: +rival.toFixed(4) }) });
           }
         }
       }
@@ -222,9 +233,9 @@ export class SpeakerGate {
   }
 
   /** Mean score of the windows covering sample `m`; undefined when none is scored yet. */
-  windowScore(m) {
+  windowScore(m, key = 'score') {
     let sum = 0, n = 0;
-    for (const w of this.windows) if (w.score != null && w.end - this.o.windowSec * SR <= m && m <= w.end) { sum += w.score; n++; }
+    for (const w of this.windows) if (w.score != null && w.end - this.o.windowSec * SR <= m && m <= w.end) { sum += w[key]; n++; }
     return n ? sum / n : undefined;
   }
 
@@ -260,7 +271,7 @@ export class SpeakerGate {
     if (!this.enabled) return { keep: true, unsure: false, reason: 'off', w: null, lab: null, labSec: 0 };
     const cont = !!(prev && !/^\s/.test(t.text) && prev.speaker === t.speaker);
     const d = cont ? { keep: prev.keep, reason: 'cont', w: null, lab: null, labSec: 0 } : this._judgeDetail(t, prev);
-    d.unsure = cont ? !!prev.unsure : ['follow', 'no_score', 'no_model'].includes(d.reason);   // a piece shares its word's fate; an unscored word stays open
+    d.unsure = cont ? !!prev.unsure : ['follow', 'no_score', 'no_model', 'win_close'].includes(d.reason);   // a piece shares its word's fate; an unscored word stays open
     return d;
   }
 
@@ -317,13 +328,19 @@ export class SpeakerGate {
     const r = (keep, reason) => ({ keep, reason, w, lab: lab?.score ?? null, labSec });
     if (o.veto != null && w != null && w < o.veto) return r(false, lab?.score != null ? 'label_veto' : 'win_low');
     if (lab?.score != null) {
+      if (lab.rival > lab.score) return r(false, 'label_blocked');
       if (o.labelMargin != null) {
         let best = -Infinity;
-        for (const [k, l] of this.labels) if (k !== t.speaker && l.score != null && l.who === lab.who && l.score > best) best = l.score;
+        for (const [k, l] of this.labels) if (k !== t.speaker && l.score != null && !(l.rival > l.score) && l.who === lab.who && l.score > best) best = l.score;
         if (o.labelMargin === 0 ? best > lab.score : best - lab.score >= o.labelMargin) return r(false, 'label_outscored');
       }
       if (lab.score >= o.threshold) return r(true, 'label_ok');
       if (lab.score < o.labelReject) return r(false, 'label_low');
+    }
+    if (w != null && this.blocked.length && lab?.score == null) {   // no label yet: only a clear lead settles it
+      const mid = (t.start_ms + t.end_ms) * SR / 2000, lead = w - this.windowScore(mid, 'rival');
+      if (lead < -o.rivalMargin && this.windows.at(-1).end >= mid + (o.windowSec - o.hopSec) * SR) return r(false, 'win_blocked');
+      if (lead < o.rivalMargin && w >= o.windowThreshold) return r(true, 'win_close');
     }
     if (w != null) return r(w >= o.windowThreshold, w >= o.windowThreshold ? 'win_ok' : 'win_low');
     const follow = !!(prev?.keep && prev.speaker === t.speaker);
@@ -333,6 +350,6 @@ export class SpeakerGate {
   /** Debug/UI snapshot: per-label scores + the latest window. */
   get state() {
     const last = this.windows.at(-1);
-    return { ready: !!this.model, window: last?.score, dropped: this.dropped, labels: Object.fromEntries([...this.labels].map(([k, l]) => [k, { sec: +l.sec.toFixed(1), score: l.score }])) };
+    return { ready: !!this.model, window: last?.score, dropped: this.dropped, labels: Object.fromEntries([...this.labels].map(([k, l]) => [k, { sec: +l.sec.toFixed(1), score: l.score, ...(this.blocked.length && { rival: l.rival }) }])) };
   }
 }

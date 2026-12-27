@@ -158,3 +158,32 @@ test('enabled flips live: off passes every word settled, on judges again', async
   g.enabled = true;
   assert.equal(g.admit(yo), false);
 });
+
+test('blocked voiceprint: the nearer print wins, a close window waits for the label', async () => {
+  // Twins: prints 0.8 alike, so each passes the other's absolute threshold.
+  const me = [1, 0], twin = [0.8, 0.6];
+  const twins = { embed: async (pcm) => { let s = 0; for (const v of pcm) s += v; return Float32Array.from(s > 0 ? me : twin); } };
+  const opts = { voiceprint: me, model: twins };
+  const word = (ms, speaker, is_final = false) => ({ text: ' szia', start_ms: ms, end_ms: ms + 400, speaker, is_final });
+  const without = await gateWith([[3, 1], [3, -1]], opts);
+  assert.equal(without.admit(word(5000, '2')), true);   // without the blocked print the twin passes
+  const g = await gateWith([[3, 1], [3, -1]], { ...opts, blockedVoiceprints: [twin] });
+  assert.equal(g.verdict(word(5000, '2')).unsure, true);   // later windows may still show another speaker
+  g.pushSent(tone(1, -1)); await tick();
+  assert.equal(g.admit(word(1000, '1')), true);
+  assert.equal(g.admit(word(5000, '2')), false);        // window alone
+  for (let ms = 3200; ms < 5600; ms += 400) g.admit(word(ms, '2', true));
+  await tick();
+  g.windowScore = () => undefined;
+  assert.equal(g.admit(word(5000, '2')), false);        // label
+  // A blocked label scoring above the owner's never outscores the owner
+  g.labels.set('1', { segs: [], sec: 4, scoredSec: 4, score: 0.60, rival: 0.50, who: 0 });
+  g.labels.set('2', { segs: [], sec: 4, scoredSec: 4, score: 0.75, rival: 0.85, who: 0 });
+  assert.equal(g.admit(word(1000, '1')), true);
+  assert.equal(g.admit(word(5000, '2')), false);
+  // Too close to call on a window: kept but unsure, so the label settles it
+  g.windowScore = (m, key) => (key === 'rival' ? 0.62 : 0.60);
+  assert.deepEqual(g.verdict(word(1000, '3')), { speaker: '3', keep: true, unsure: true });
+  g.labels.set('3', { segs: [], sec: 4, scoredSec: 4, score: 0.55, rival: 0.65, who: 0 });
+  assert.equal(g.rejudge(word(1000, '3')).keep, false);
+});
